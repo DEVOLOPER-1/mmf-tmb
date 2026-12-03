@@ -7,6 +7,7 @@
  "gdc_processes": 1,
  "workers": 2,
  "time_budget_hours": 2,
+ "drive_root_id": "",
  "local_root": "~/uterus_tmb_data",
  "work_dir": "~/uterus_tmb/scratch",
  "dashboard_every": 1,

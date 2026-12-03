@@ -1,7 +1,4 @@
 {
- "cohorts": [
-  "TCGA-UCEC"
- ],
  "storage": "Google Drive (Molab)",
  "overwrite": "skip existing (resume)",
  "slide_limit": 0,
@@ -12,5 +9,6 @@
  "local_root": "~/uterus_tmb_data",
  "work_dir": "~/uterus_tmb/scratch",
  "dashboard_every": 10,
- "config_json": ""
+ "config_json": "",
+ "drive_root_id": "1lrkoVtcmT1uKwNGVqvAV6HxKWMWg70x6"
 }

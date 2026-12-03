@@ -37,3 +37,4 @@ configs/local.json
 .ruff_cache/
 .pytest_cache/
 .DS_Store
+/.agentbridge/

@@ -1675,6 +1675,10 @@ def _():
                     value="~/uterus_tmb_data",
                     label="Local root (HPC) - must contain tcga/ with the manifests",
                 ),
+                "drive_root_id": mo.ui.text(
+                    value="",
+                    label="Drive root folder ID (Google Drive only; empty = gdrive://uterus_tmb_data)",
+                ),
                 "work_dir": mo.ui.text(
                     value="~/ucec_scratch",
                     label="Scratch dir (one slide at a time lives here)",
@@ -1731,6 +1735,7 @@ def _(settings):
     MAX_GB = float(S.get("max_gb") or 0)
     GDC_PROCESSES = int(S.get("gdc_processes") or 2)
     LOCAL_ROOT = str(S.get("local_root") or "~/uterus_tmb_data")
+    DRIVE_ROOT_ID = str(S.get("drive_root_id") or "").strip()
     WORK_DIR = Path(str(S.get("work_dir") or "~/ucec_scratch")).expanduser()
     DASHBOARD_EVERY = int(S.get("dashboard_every") or 5)
     _slurm_cpus = int(os.environ.get("SLURM_CPUS_PER_TASK") or 0)
@@ -1766,6 +1771,7 @@ def _(settings):
         AUTO,
         COHORTS,
         DASHBOARD_EVERY,
+        DRIVE_ROOT_ID,
         GDC_CLIENT_ZIP_NAME,
         GDC_PROCESSES,
         KEEP_LOCAL_SVS,
@@ -1838,16 +1844,26 @@ def _(COHORTS):
 
 
 @app.cell
-def _(LOCAL_ROOT, STORAGE):
+def _(DRIVE_ROOT_ID, LOCAL_ROOT, STORAGE):
     if STORAGE.startswith("Google"):
         from gdrive_fsspec import GoogleDriveFileSystem
 
-        fs = GoogleDriveFileSystem(
-            use_listings_cache=True,
-            skip_instance_cache=True,
-            auth_kwargs={"use_local_webserver": False},
+        _kw = {
+            "token": "cache",
+            "use_listings_cache": True,
+            "skip_instance_cache": True,
+            "auth_kwargs": {"use_local_webserver": False},
+        }
+        if DRIVE_ROOT_ID:
+            # Point the filesystem at the shared data folder so every path below is
+            # relative to it; My Drive root does not contain it.
+            _kw["root_file_id"] = DRIVE_ROOT_ID
+        fs = GoogleDriveFileSystem(**_kw)
+        PARENT_DIR = (
+            UPath("gdrive://", fs=fs)
+            if DRIVE_ROOT_ID
+            else UPath("gdrive://uterus_tmb_data", fs=fs)
         )
-        PARENT_DIR = UPath("gdrive://uterus_tmb_data", fs=fs)
     else:
         fs = fsspec.filesystem("file")
         PARENT_DIR = UPath(str(Path(LOCAL_ROOT).expanduser()))
@@ -1880,14 +1896,25 @@ def _(SOURCES, fs, tcga_path):
         _n0 = len(jobs)
         if _src["backend"] == "gdc":
             _df = pl.read_csv(io.StringIO(_raw), separator="\t", infer_schema_length=0)
-            for _r in _df.iter_rows(named=True):
+            # One folder per patient, matching the existing dataset: <slides>/<patient_id>/.
+            # Manifests can hold DX1 and DX2 for the same patient, so keep DX1 and skip the rest.
+            _rows = sorted(
+                _df.iter_rows(named=True),
+                key=lambda r: (("-DX1" not in Path(r["filename"]).name),
+                               r["filename"]),
+            )
+            _seen: set[str] = set()
+            for _r in _rows:
                 _barcode = Path(_r["filename"]).name.split(".")[0]
                 _patient = "-".join(_barcode.split("-")[:3])
+                if _patient in _seen:
+                    continue
+                _seen.add(_patient)
                 jobs.append(
                     {
                         "cohort": _cohort,
                         "backend": "gdc",
-                        "slide_key": f"{_cohort}__{_barcode}",
+                        "slide_key": _patient,
                         "patient_id": _patient,
                         "barcode": _barcode,
                         "id": _r["id"],
