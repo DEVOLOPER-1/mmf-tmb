@@ -34,6 +34,7 @@ with app.setup:
     import os
     import random
     import shutil
+    import socket
     import subprocess
     import tarfile
     import tempfile
@@ -52,6 +53,24 @@ with app.setup:
     # Explicit path -> Google Drive file/folder ID cache (completely bypasses fsspec's broken dircache)
     DRIVE_ID_CACHE: dict[str, str] = {}
     DRIVE_PREWARMED_PARENTS: set[str] = set()
+    # googleapiclient/httplib2 is NOT thread-safe: one shared service object used from several
+    # slide workers corrupts the TLS stream and hangs. Every Drive call takes this lock.
+    DRIVE_LOCK = threading.RLock()
+
+    # httplib2 uses the global default timeout (None = block forever). A stalled TLS read was
+    # what left the notebook "running" indefinitely, so make every socket fail fast and let
+    # retry_fs_op retry it.
+    socket.setdefaulttimeout(120)
+
+    if os.environ.get("SLURM_JOB_ID"):
+        # IPv6 egress is blackholed on MOHESR-HPC compute nodes; resolve IPv4 only so tools
+        # fail over instead of hanging on an AAAA record.
+        _orig_getaddrinfo = socket.getaddrinfo
+
+        def _ipv4_getaddrinfo(host, port, family=0, *a, **kw):
+            return _orig_getaddrinfo(host, port, socket.AF_INET, *a, **kw)
+
+        socket.getaddrinfo = _ipv4_getaddrinfo
 
     # Cap native thread pools so single-process tiling stays lightweight in container RAM
     os.environ["POLARS_MAX_THREADS"] = "2"
@@ -229,7 +248,8 @@ def is_local_fs(fs) -> bool:
 def retry_fs_op(fn, retries=5, base_delay=2.0):
     for attempt in range(1, retries + 1):
         try:
-            return fn()
+            with DRIVE_LOCK:
+                return fn()
         except Exception as e:
             if attempt == retries:
                 raise
@@ -302,6 +322,10 @@ def gdrive_resolve_id(
             parent_id = DRIVE_ID_CACHE[cur_path]
             continue
 
+        # Parent was listed in full and this child is not in it -> it does not exist.
+        if "/".join(parts[:i]) in DRIVE_PREWARMED_PARENTS and not create_dir:
+            return None
+
         escaped = part.replace("\\", "\\\\").replace("'", "\\'")
         mime_filter = (
             " and mimeType = 'application/vnd.google-apps.folder'" if want_dir else ""
@@ -324,7 +348,10 @@ def gdrive_resolve_id(
             item_id = files[0]["id"]
             DRIVE_ID_CACHE[cur_path] = item_id
             parent_id = item_id
-        elif (not is_last) or (is_dir and create_dir):
+        elif create_dir and ((not is_last) or is_dir):
+            # Only create when the caller asked for it. Read-only lookups (resume checks,
+            # remote_exists) used to land here and silently mkdir every missing slide folder,
+            # which is what littered Drive with empty folders.
             meta = {
                 "name": part,
                 "mimeType": "application/vnd.google-apps.folder",
@@ -377,6 +404,107 @@ def remote_exists(fs, remote_path) -> bool:
         return gdrive_resolve_id(fs, remote_path, is_dir=False, create_dir=False) is not None
 
     return retry_fs_op(_op)
+
+
+@app.function
+def gdrive_list_all(fs, q: str, fields: str) -> list[dict]:
+    """Paginate one Drive query to the end (1000 per page) under the Drive lock."""
+    out, token = [], None
+    while True:
+
+        def _op(token=token):
+            return (
+                fs.srv.files()
+                .list(
+                    q=q,
+                    fields=f"nextPageToken, files({fields})",
+                    pageSize=1000,
+                    pageToken=token,
+                    spaces="drive",
+                    supportsAllDrives=True,
+                    includeItemsFromAllDrives=True,
+                )
+                .execute(num_retries=3)
+            )
+
+        res = retry_fs_op(_op)
+        out.extend(res.get("files", []))
+        token = res.get("nextPageToken")
+        if not token:
+            return out
+
+
+@app.function
+def completed_slide_keys(fs, slides_path) -> set[str]:
+    """Slide folders under `slides_path` that already hold slide_meta.json (the completion
+    marker). Drive: two bulk queries instead of one API round-trip per slide."""
+    if is_local_fs(fs):
+        root = Path(fs._strip_protocol(str(slides_path)))
+        if not root.is_dir():
+            return set()
+        return {d.name for d in root.iterdir() if (d / "slide_meta.json").is_file()}
+
+    norm = gdrive_norm(fs, slides_path)
+    folder_id = gdrive_resolve_id(fs, norm, is_dir=True, create_dir=False)
+    if not folder_id:
+        return set()
+    gdrive_prewarm_children(fs, norm, folder_id)
+    markers = gdrive_list_all(
+        fs, "name = 'slide_meta.json' and trashed = false", "id, parents"
+    )
+    marked_parents = {par for m in markers for par in (m.get("parents") or [])}
+    prefix = norm + "/"
+    return {
+        path[len(prefix):]
+        for path, fid in DRIVE_ID_CACHE.items()
+        if path.startswith(prefix) and "/" not in path[len(prefix):] and fid in marked_parents
+    }
+
+
+@app.function
+def prune_empty_slide_folders(fs, slides_path) -> int:
+    """Move EMPTY slide folders under `slides_path` to the Drive trash (recoverable).
+    Cleans up the mess left by the old lookup bug. Never touches folders holding any file."""
+    if is_local_fs(fs):
+        root = Path(fs._strip_protocol(str(slides_path)))
+        n = 0
+        if root.is_dir():
+            for d in root.iterdir():
+                if d.is_dir() and not any(d.iterdir()):
+                    d.rmdir()
+                    n += 1
+        return n
+
+    norm = gdrive_norm(fs, slides_path)
+    folder_id = gdrive_resolve_id(fs, norm, is_dir=True, create_dir=False)
+    if not folder_id:
+        return 0
+    DRIVE_PREWARMED_PARENTS.discard(norm)
+    gdrive_prewarm_children(fs, norm, folder_id)
+    files = gdrive_list_all(
+        fs,
+        "mimeType != 'application/vnd.google-apps.folder' and trashed = false",
+        "parents",
+    )
+    if not files:  # listing failed or Drive looks empty: refuse to guess
+        return 0
+    non_empty = {par for f in files for par in (f.get("parents") or [])}
+    prefix = norm + "/"
+    n = 0
+    for path, fid in list(DRIVE_ID_CACHE.items()):
+        if not path.startswith(prefix) or "/" in path[len(prefix):] or fid in non_empty:
+            continue
+        kids = gdrive_list_all(fs, f"'{fid}' in parents and trashed = false", "id")
+        if kids:  # a subfolder, or a file the bulk query missed
+            continue
+        retry_fs_op(
+            lambda fid=fid: fs.srv.files()
+            .update(fileId=fid, body={"trashed": True}, supportsAllDrives=True)
+            .execute(num_retries=3)
+        )
+        DRIVE_ID_CACHE.pop(path, None)
+        n += 1
+    return n
 
 
 @app.function
@@ -1695,6 +1823,10 @@ def _():
                     start=1, stop=100, step=1, value=5,
                     label="Push dashboard/status to storage every N slides",
                 ),
+                "prune_empty_folders": mo.ui.checkbox(
+                    value=True,
+                    label="Trash empty slide folders on Drive before the run (recoverable)",
+                ),
                 "config_json": mo.ui.text(
                     value="",
                     label="Headless config JSON (overrides this form; used by Slurm)",
@@ -1738,15 +1870,25 @@ def _(settings):
     DRIVE_ROOT_ID = str(S.get("drive_root_id") or "").strip()
     WORK_DIR = Path(str(S.get("work_dir") or "~/ucec_scratch")).expanduser()
     DASHBOARD_EVERY = int(S.get("dashboard_every") or 5)
+    PRUNE_EMPTY = bool(S.get("prune_empty_folders", True))
     _slurm_cpus = int(os.environ.get("SLURM_CPUS_PER_TASK") or 0)
     WORKERS = max(1, min(8, int(S.get("workers") or (_slurm_cpus or 1))))
+    if _slurm_cpus:  # never run more slides than the job was given cores for
+        WORKERS = min(WORKERS, _slurm_cpus)
     _budget_h = float(S.get("time_budget_hours") or 0)
     if not _budget_h and os.environ.get("SLURM_JOB_END_TIME"):
         try:
             _budget_h = max(0.0, (int(os.environ["SLURM_JOB_END_TIME"]) - time.time()) / 3600 - 0.25)
         except Exception:
             _budget_h = 0.0
-    TIME_BUDGET_H = round(_budget_h, 2)
+    if os.environ.get("SLURM_JOB_END_TIME"):
+        # a configured budget longer than the allocation would be killed mid-slide by Slurm
+        try:
+            _left = (int(os.environ["SLURM_JOB_END_TIME"]) - time.time()) / 3600 - 0.25
+            _budget_h = min(_budget_h, _left) if _budget_h else _left
+        except Exception:
+            pass
+    TIME_BUDGET_H = round(max(0.0, _budget_h), 2)
     CFG_JSON = str(S.get("config_json") or "").strip()
 
     KEEP_LOCAL_SVS = False
@@ -1778,6 +1920,7 @@ def _(settings):
         LOCAL_ROOT,
         MAX_GB,
         OVERWRITE,
+        PRUNE_EMPTY,
         SLIDE_LIMIT,
         STORAGE,
         TIME_BUDGET_H,
@@ -2383,6 +2526,7 @@ def _(
     KEEP_LOCAL_SVS,
     MAX_GB,
     OVERWRITE,
+    PRUNE_EMPTY,
     ProgressTracker,
     SLIDE_LIMIT,
     SOURCES,
@@ -2431,10 +2575,14 @@ def _(
         print(f"idc-index ready: {len(_idc_client.index):,} series indexed", flush=True)
 
     # ---------- work selection (resume-aware) ----------
+    if PRUNE_EMPTY:
+        print(f"pruned {prune_empty_slide_folders(fs, slides_path)} empty slide folders", flush=True)
+    _t = time.time()
+    _done_keys = set() if OVERWRITE else completed_slide_keys(fs, slides_path)
+    print(f"resume scan: {len(_done_keys)} complete slides found in {time.time() - _t:.1f}s", flush=True)
     _pending, _skipped = [], 0
     for _job in jobs:
-        _marker = slides_path / _job["slide_key"] / "slide_meta.json"
-        if (not OVERWRITE) and remote_exists(fs, _marker):
+        if _job["slide_key"] in _done_keys:
             _skipped += 1
             continue
         _pending.append(_job)

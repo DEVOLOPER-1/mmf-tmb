@@ -4,10 +4,10 @@
  "slide_limit": 0,
  "max_gb": 0,
  "gdc_processes": 2,
- "workers": 8,
- "time_budget_hours": 22,
+ "workers": 5,
+ "time_budget_hours": 0,
  "local_root": "~/uterus_tmb_data",
- "work_dir": "~/uterus_tmb/scratch",
+ "work_dir": "/tmp/uterus_scratch",
  "dashboard_every": 10,
  "config_json": "",
  "drive_root_id": "1lrkoVtcmT1uKwNGVqvAV6HxKWMWg70x6"

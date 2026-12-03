@@ -3,7 +3,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=5
 #SBATCH --mem=32G
-#SBATCH --time=06:00:00
+#SBATCH --time=24:00:00
 #SBATCH --output=/nfs/slurm/%u/uterus_tmb/logs/tile_%j.out
 #SBATCH --error=/nfs/slurm/%u/uterus_tmb/logs/tile_%j.err
 
