@@ -1538,7 +1538,6 @@ def run_wsi_pipeline_sequential(
                 flush=True,
             )
             remote = slides_path / pid
-            ensure_drive_folder(fs, remote)
             for name in (
                 "tiles.tar",
                 "tile_index.parquet",
@@ -2688,7 +2687,6 @@ def _(
 
             _prog.stage("uploading")
             _remote = slides_path / _key
-            ensure_drive_folder(fs, _remote)
             for _name in ("tiles.tar", "tile_index.parquet", "rejected_samples.tar",
                           "thumbnail.jpg", "slide_meta.json"):
                 upload_file(fs, _out / _name, _remote / _name)
