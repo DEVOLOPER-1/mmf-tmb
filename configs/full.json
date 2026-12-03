@@ -1,8 +1,8 @@
 {
  "cohorts": [
   "TCGA-UCEC",
-  "TCGA-UCS",
   "CPTAC-UCEC",
+  "TCGA-UCS",
   "TCGA-CESC",
   "TCGA-OV"
  ],
