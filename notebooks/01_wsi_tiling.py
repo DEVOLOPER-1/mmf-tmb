@@ -2618,6 +2618,7 @@ def _(
             print(f"  [dashboard push failed: {_e}]", flush=True)
 
     # ---------- fetchers ----------
+    IDC_DOWNLOAD_TIMEOUT_S = 900  # a blocked IDC bucket must fail a slide, not wedge the job
     def _fetch_gdc(job, dl_dir):
         return gdc_download_single(
             job, dl_dir, gdc_bin=gdc_bin, prefer_gdc_client=_use_gdc,
@@ -2628,10 +2629,32 @@ def _(
         _dest = Path(dl_dir) / job["id"]
         _hits = list(_dest.rglob("*.dcm")) if _dest.exists() else []
         if not _hits:
-            _idc_client.download_from_selection(
-                downloadDir=str(_dest), seriesInstanceUID=[job["id"]],
-                quiet=True, show_progress_bar=False,
-            )
+            # idc-index shells out to its own downloader with no timeout. On a node whose
+            # egress to the IDC buckets is blackholed this blocks forever (observed: gpu1
+            # sat 52 min with zero bytes while the same series pulled in 38 s from the login
+            # node). Run it in a daemon thread so a blocked endpoint becomes a failed slide
+            # with a legible reason instead of a wedged job.
+            _err: list[BaseException] = []
+
+            def _pull():
+                try:
+                    _idc_client.download_from_selection(
+                        downloadDir=str(_dest), seriesInstanceUID=[job["id"]],
+                        quiet=True, show_progress_bar=False,
+                    )
+                except BaseException as _exc:  # surface inside the worker, not a silent thread
+                    _err.append(_exc)
+
+            _t = threading.Thread(target=_pull, daemon=True)
+            _t.start()
+            _t.join(IDC_DOWNLOAD_TIMEOUT_S)
+            if _t.is_alive():
+                raise TimeoutError(
+                    f"IDC download exceeded {IDC_DOWNLOAD_TIMEOUT_S}s for {job['id']} "
+                    f"(no bytes: check egress to the IDC S3/GCS buckets from this node)"
+                )
+            if _err:
+                raise _err[0]
             _hits = list(_dest.rglob("*.dcm"))
         if not _hits:
             raise RuntimeError(f"IDC returned no DICOM for {job['id']}")
