@@ -2419,7 +2419,10 @@ def _(
     _pending_gb = sum(j["size"] for j in _pending) / 1e9
     _cohort_totals: dict = {}
     for _j in _pending:
-        _c = _j["slide_key"].split("__")[0] if "__" in _j["slide_key"] else "unspecified"
+        # the job dict is authoritative: GDC jobs are keyed by bare patient id
+        _c = _j.get("cohort") or (
+            _j["slide_key"].split("__")[0] if "__" in _j["slide_key"] else "unspecified"
+        )
         _cohort_totals[_c] = _cohort_totals.get(_c, 0) + 1
     print("cohort queue:", ", ".join(f"{c} {n}" for c, n in _cohort_totals.items()), flush=True)
     _prog = ProgressTracker(
@@ -2510,7 +2513,7 @@ def _(
         _out.mkdir(parents=True, exist_ok=True)
         _src = None
         _t0 = time.time()
-        _prog.start(_key, _idx, _job["size"])
+        _prog.start(_key, _idx, _job["size"], _job.get("cohort"))
         try:
             _prog.stage("downloading")
             _src = _fetch_gdc(_job, _dl_dir) if _job["backend"] == "gdc" else _fetch_idc(_job, _dl_dir)
@@ -2554,7 +2557,8 @@ def _(
 
             with _gb_lock:
                 _state["gb"] += _job["size"] / 1e9
-            _prog.finish(_key, _meta["n_kept"], _meta["n_candidates"], time.time() - _t0, _job["size"])
+            _prog.finish(_key, _meta["n_kept"], _meta["n_candidates"], time.time() - _t0,
+                         _job["size"], _job.get("cohort"))
             print(
                 f"[{_idx}/{len(_pending)}] {_key} ok {_meta['n_kept']}/{_meta['n_candidates']} tiles "
                 f"{_meta['seconds']}s | ETA {_prog._eta_txt()}",
@@ -2563,7 +2567,7 @@ def _(
             return ("ok", _key, _meta)
         except Exception as _e:
             _err = f"{type(_e).__name__}: {_e}"
-            _prog.fail(_key, _err)
+            _prog.fail(_key, _err, _job.get("cohort"))
             print(f"[{_idx}/{len(_pending)}] {_key} FAILED -> {_err}", flush=True)
             return ("fail", _key, _err)
         finally:

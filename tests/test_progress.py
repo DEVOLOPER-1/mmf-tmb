@@ -90,6 +90,19 @@ def test_concurrent_workers_do_not_lose_writes():
     assert len(list(d.glob(".*.tmp"))) == 0             # no temp files left behind
 
 
+def test_explicit_cohort_overrides_patient_key():
+    """GDC jobs are keyed by bare patient id; the job's cohort must win."""
+    t, d = _fresh()
+    t.start("TCGA-BI-A20A", 1, 100, "TCGA-UCEC")
+    t.finish("TCGA-BI-A20A", 10, 12, 1.0, 100, "TCGA-UCEC")
+    t.start("TCGA-13-1488", 2, 100, "TCGA-OV")
+    t.fail("TCGA-13-1488", "boom", "TCGA-OV")
+    st = json.loads((d / "progress.json").read_text())
+    assert st["cohorts"]["TCGA-UCEC"]["done"] == 1
+    assert st["cohorts"]["TCGA-OV"]["failed"] == 1
+    assert st["cohorts"].get("unspecified", {}).get("done", 0) == 0
+
+
 def test_rates_are_clamped_at_start():
     t, d = _fresh()
     t.start("CPTAC-UCEC__x__1", 1, 10)

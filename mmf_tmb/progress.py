@@ -82,18 +82,24 @@ class ProgressTracker:
         with open(self.jsonl_path, "a") as fh:
             fh.write(json.dumps(rec) + "\n")
 
+    @staticmethod
+    def _cohort_for(key, cohort=None) -> str:
+        """Explicit cohort wins: GDC jobs are keyed by bare patient id, which carries no
+        cohort, so relying on key parsing alone silently collapses them into one bucket."""
+        return str(cohort) if cohort else cohort_of(key)
+
     def _cslot(self, cohort: str) -> dict:
         cs = self.state["cohorts"]
         if cohort not in cs:
             cs[cohort] = {"total": 0, "done": 0, "failed": 0, "tiles": 0, "gb": 0.0}
         return cs[cohort]
 
-    def start(self, key, n, size_bytes):
+    def start(self, key, n, size_bytes, cohort=None):
         with self._lk:
-            self._start(key, n, size_bytes)
+            self._start(key, n, size_bytes, cohort)
 
-    def _start(self, key, n, size_bytes):
-        cohort = cohort_of(key)
+    def _start(self, key, n, size_bytes, cohort=None):
+        cohort = self._cohort_for(key, cohort)
         self.state["current"] = {
             "key": key,
             "cohort": cohort,
@@ -114,12 +120,12 @@ class ProgressTracker:
         self.state["updated"] = time.time()
         self._log("stage", stage=stage, key=(self.state["current"] or {}).get("key"))
 
-    def finish(self, key, kept, cand, seconds, size_bytes):
+    def finish(self, key, kept, cand, seconds, size_bytes, cohort=None):
         with self._lk:
-            self._finish(key, kept, cand, seconds, size_bytes)
+            self._finish(key, kept, cand, seconds, size_bytes, cohort)
 
-    def _finish(self, key, kept, cand, seconds, size_bytes):
-        cohort = cohort_of(key)
+    def _finish(self, key, kept, cand, seconds, size_bytes, cohort=None):
+        cohort = self._cohort_for(key, cohort)
         self.state["done"] += 1
         self.state["tiles_kept"] += int(kept)
         self.state["bytes_downloaded"] += int(size_bytes)
@@ -137,12 +143,12 @@ class ProgressTracker:
         self._log("finish", key=key, kept=kept, cand=cand, seconds=round(float(seconds), 1), cohort=cohort)
         self._write(bump=True)
 
-    def fail(self, key, err):
+    def fail(self, key, err, cohort=None):
         with self._lk:
-            self._fail(key, err)
+            self._fail(key, err, cohort)
 
-    def _fail(self, key, err):
-        cohort = cohort_of(key)
+    def _fail(self, key, err, cohort=None):
+        cohort = self._cohort_for(key, cohort)
         self.state["failed"] += 1
         cs = self._cslot(cohort)
         cs["failed"] += 1
@@ -154,14 +160,14 @@ class ProgressTracker:
         self._log("fail", key=key, error=str(err)[:300], cohort=cohort)
         self._write(bump=True)
 
-    def skip(self, key):
+    def skip(self, key, cohort=None):
         with self._lk:
-            self._skip(key)
+            self._skip(key, cohort)
 
-    def _skip(self, key):
+    def _skip(self, key, cohort=None):
         self.state["skipped"] += 1
         self.state["recent"] = (
-            [{"key": key, "status": "skipped", "cohort": cohort_of(key)}]
+            [{"key": key, "status": "skipped", "cohort": self._cohort_for(key, cohort)}]
             + self.state["recent"]
         )[:40]
         self.state["updated"] = time.time()
