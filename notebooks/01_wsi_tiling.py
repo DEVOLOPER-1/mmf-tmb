@@ -2322,200 +2322,15 @@ def _(ANNOT_REGISTRY, SOURCES, cfg, fs, tcga_path):
 
 @app.cell
 def _(WORK_DIR):
-    class ProgressTracker:
-        """Append-only event log + atomic JSON state + self-refreshing HTML dashboard."""
+    # Progress tracking lives in mmf_tmb/progress.py (unit-tested there); this cell
+    # only resolves the repo root and re-exports it so existing references keep working.
+    import sys as _sys
+    from pathlib import Path as _Path
 
-        def __init__(self, work_dir, total_jobs, total_gb, every=5):
-            self.dir = Path(work_dir)
-            self.dir.mkdir(parents=True, exist_ok=True)
-            self.json_path = self.dir / "progress.json"
-            self.jsonl_path = self.dir / "progress.jsonl"
-            self.html_path = self.dir / "dashboard.html"
-            self.txt_path = self.dir / "status.txt"
-            self.every = max(1, int(every))
-            self._lk = threading.Lock()
-            self.total_jobs = int(total_jobs)
-            self.total_gb = float(total_gb)
-            self.t0 = time.time()
-            self.state = {
-                "started": self.t0,
-                "updated": self.t0,
-                "total_jobs": self.total_jobs,
-                "total_gb": round(self.total_gb, 2),
-                "done": 0,
-                "failed": 0,
-                "skipped": 0,
-                "tiles_kept": 0,
-                "bytes_downloaded": 0,
-                "current": None,
-                "eta_seconds": None,
-                "recent": [],
-            }
-            self._write()
-
-        # ---------------- events ----------------
-        def _log(self, kind, **kw):
-            rec = {"ts": round(time.time(), 3), "event": kind, **kw}
-            with open(self.jsonl_path, "a") as fh:
-                fh.write(json.dumps(rec) + "\n")
-
-        def start(self, key, n, size_bytes):
-            with self._lk:
-                self._start(key, n, size_bytes)
-
-        def _start(self, key, n, size_bytes):
-            self.state["current"] = {
-                "key": key,
-                "index": n,
-                "stage": "downloading",
-                "size_gb": round(size_bytes / 1e9, 2),
-                "since": round(time.time(), 1),
-            }
-            self.state["updated"] = time.time()
-            self._log("start", key=key, index=n, gb=round(size_bytes / 1e9, 3))
-            self._write()
-
-        def stage(self, stage):
-            if self.state["current"]:
-                self.state["current"]["stage"] = stage
-                self.state["current"]["since"] = round(time.time(), 1)
-            self.state["updated"] = time.time()
-            self._log("stage", stage=stage, key=(self.state["current"] or {}).get("key"))
-            self._write()
-
-        def finish(self, key, kept, cand, seconds, size_bytes):
-            with self._lk:
-                self._finish(key, kept, cand, seconds, size_bytes)
-
-        def _finish(self, key, kept, cand, seconds, size_bytes):
-            self.state["done"] += 1
-            self.state["tiles_kept"] += int(kept)
-            self.state["bytes_downloaded"] += int(size_bytes)
-            self.state["recent"] = (
-                [{"key": key, "status": "ok", "kept": int(kept), "cand": int(cand),
-                  "seconds": round(float(seconds), 1), "gb": round(size_bytes / 1e9, 2)},]
-                + self.state["recent"]
-            )[:40]
-            self._recalc()
-            self._log("finish", key=key, kept=kept, cand=cand, seconds=round(seconds, 1))
-            self._write(bump=True)
-
-        def fail(self, key, err):
-            with self._lk:
-                self._fail(key, err)
-
-        def _fail(self, key, err):
-            self.state["failed"] += 1
-            self.state["recent"] = (
-                [{"key": key, "status": "failed", "error": str(err)[:180]},]
-                + self.state["recent"]
-            )[:40]
-            self._recalc()
-            self._log("fail", key=key, error=str(err)[:300])
-            self._write(bump=True)
-
-        def skip(self, key):
-            with self._lk:
-                self._skip(key)
-
-        def _skip(self, key):
-            self.state["skipped"] += 1
-            self.state["recent"] = [{"key": key, "status": "skipped"},] + self.state["recent"]
-            self.state["recent"] = self.state["recent"][:40]
-            self._log("skip", key=key)
-            self._write()
-
-        # ---------------- computation ----------------
-        def _recalc(self):
-            seen = self.state["done"] + self.state["failed"]
-            elapsed = max(1e-6, time.time() - self.t0)
-            self.state["elapsed_seconds"] = round(elapsed, 1)
-            self.state["slides_per_min"] = round(seen / elapsed * 60, 2) if seen else 0.0
-            remaining = max(0, self.total_jobs - seen)
-            if seen >= 3:
-                self.state["eta_seconds"] = round(elapsed / seen * remaining, 0)
-            gb_done = self.state["bytes_downloaded"] / 1e9
-            self.state["throughput_mb_s"] = round(gb_done * 1000 / elapsed, 1) if gb_done else 0.0
-
-        # ---------------- rendering ----------------
-        def _bar(self):
-            tot = max(1, self.total_jobs)
-            frac = min(1.0, (self.state["done"] + self.state["failed"]) / tot)
-            filled = int(round(frac * 40))
-            return "#" * filled + "." * (40 - filled), frac
-
-        def _eta_txt(self):
-            e = self.state.get("eta_seconds")
-            if not e:
-                return "-"
-            e = int(e)
-            return f"{e // 3600}h{(e % 3600) // 60:02d}m"
-
-        def _write(self, bump=False):
-            self.state["updated"] = time.time()
-            # Unique per process+thread: forked slide workers each hold this object, and a
-            # shared "progress.json.tmp" let one worker's os.replace hit a file another had
-            # already moved, raising FileNotFoundError and failing an otherwise good slide.
-            _sfx = f"{os.getpid()}.{threading.get_ident()}"
-            tmp = self.json_path.with_name(f".{self.json_path.name}.{_sfx}.tmp")
-            tmp.write_text(json.dumps(self.state, indent=1))
-            os.replace(tmp, self.json_path)
-
-            bar, frac = self._bar()
-            cur = self.state["current"] or {}
-            rows = "".join(
-                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>".format(
-                    r.get("key", "")[:46],
-                    r.get("status", ""),
-                    r.get("kept", ""),
-                    r.get("seconds", r.get("error", "")),
-                )
-                for r in self.state["recent"][:25]
-            )
-            html = f"""<!doctype html><html><head><meta charset="utf-8">
-<meta http-equiv="refresh" content="20">
-<title>UCEC tiling progress</title>
-<style>
-body{{font:14px/1.45 -apple-system,Segoe UI,Roboto,sans-serif;margin:24px;background:#fafafa;color:#111}}
-h1{{font-size:18px;margin:0 0 12px}}
-.grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}}
-.card{{background:#fff;border:1px solid #e3e3e3;border-radius:8px;padding:10px 12px}}
-.k{{color:#666;font-size:11px;text-transform:uppercase;letter-spacing:.04em}}
-.v{{font-size:20px;font-weight:600;margin-top:2px}}
-pre{{background:#fff;border:1px solid #e3e3e3;border-radius:6px;padding:8px;overflow:auto}}
-table{{border-collapse:collapse;width:100%;background:#fff;border:1px solid #e3e3e3}}
-td,th{{border-bottom:1px solid #eee;padding:5px 8px;text-align:left;font-size:12px}}
-th{{background:#f4f4f4}}
-</style></head><body>
-<h1>UCEC WSI tiling - live progress</h1>
-<pre>{bar}  {frac * 100:.1f}%</pre>
-<div class="grid">
-<div class="card"><div class="k">done</div><div class="v">{self.state['done']} / {self.total_jobs}</div></div>
-<div class="card"><div class="k">failed</div><div class="v">{self.state['failed']}</div></div>
-<div class="card"><div class="k">tiles kept</div><div class="v">{self.state['tiles_kept']:,}</div></div>
-<div class="card"><div class="k">ETA</div><div class="v">{self._eta_txt()}</div></div>
-<div class="card"><div class="k">slides/min</div><div class="v">{self.state.get('slides_per_min', 0)}</div></div>
-<div class="card"><div class="k">throughput</div><div class="v">{self.state.get('throughput_mb_s', 0)} MB/s</div></div>
-<div class="card"><div class="k">downloaded</div><div class="v">{self.state['bytes_downloaded'] / 1e9:.2f} GB</div></div>
-<div class="card"><div class="k">current</div><div class="v" style="font-size:13px">{cur.get('key', '-')}<br><span style="color:#666">{cur.get('stage', '')}</span></div></div>
-</div>
-<h1 style="margin-top:20px">Recent slides</h1>
-<table><tr><th>slide</th><th>status</th><th>tiles</th><th>s / error</th></tr>{rows}</table>
-<p style="color:#888;font-size:11px;margin-top:14px">updated {time.strftime('%Y-%m-%d %H:%M:%S')} - auto-refreshes every 20 s</p>
-</body></html>"""
-            _h = self.html_path.with_name(f".{self.html_path.name}.{_sfx}.tmp")
-            _h.write_text(html)
-            os.replace(_h, self.html_path)
-
-            _pp = self.txt_path.with_name(f".{self.txt_path.name}.{_sfx}.tmp")
-            _pp.write_text(
-                f"{self.state['done']}/{self.total_jobs} done | failed {self.state['failed']} | "
-                f"tiles {self.state['tiles_kept']:,} | {self.state.get('slides_per_min', 0)} slides/min | "
-                f"{self.state.get('throughput_mb_s', 0)} MB/s | ETA {self._eta_txt()} | "
-                f"now: {(self.state['current'] or {}).get('key', '-')} "
-                f"[{(self.state['current'] or {}).get('stage', '')}]\n"
-            )
-            os.replace(_pp, self.txt_path)
+    for _cand in (_Path.cwd(), _Path.cwd().parent):
+        if (_cand / "mmf_tmb" / "progress.py").exists() and str(_cand) not in _sys.path:
+            _sys.path.insert(0, str(_cand))
+    from mmf_tmb.progress import ProgressTracker
 
     return (ProgressTracker,)
 
@@ -2602,7 +2417,14 @@ def _(
         mo.stop(True, mo.md(f"Nothing to do - all {_skipped} slides already complete."))
 
     _pending_gb = sum(j["size"] for j in _pending) / 1e9
-    _prog = ProgressTracker(WORK_DIR, len(_pending), _pending_gb, DASHBOARD_EVERY)
+    _cohort_totals: dict = {}
+    for _j in _pending:
+        _c = _j["slide_key"].split("__")[0] if "__" in _j["slide_key"] else "unspecified"
+        _cohort_totals[_c] = _cohort_totals.get(_c, 0) + 1
+    print("cohort queue:", ", ".join(f"{c} {n}" for c, n in _cohort_totals.items()), flush=True)
+    _prog = ProgressTracker(
+        WORK_DIR, len(_pending), _pending_gb, DASHBOARD_EVERY, cohort_totals=_cohort_totals
+    )
     print(
         f"pending {len(_pending)} slides ({_pending_gb:.1f} GB) | workers {WORKERS} | "
         f"budget {TIME_BUDGET_H or 'unlimited'} h | skipped {_skipped}",
