@@ -2,6 +2,7 @@
  "cohorts": [
   "TCGA-UCEC",
   "TCGA-UCS",
+  "CPTAC-UCEC",
   "TCGA-CESC",
   "TCGA-OV"
  ],

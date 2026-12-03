@@ -38,7 +38,8 @@ if [ ! -x "$ENV/bin/python" ]; then
 fi
 "$UV" pip install --python "$ENV/bin/python" marimo polars pyarrow numpy pillow \
     opencv-python-headless openslide-python openslide-bin tqdm universal-pathlib \
-    fsspec gdrive-fsspec google-api-python-client 2>&1 | tail -3
+    fsspec gdrive-fsspec google-api-python-client \
+    wsidicom pydicom idc-index 2>&1 | tail -3
 "$ENV/bin/python" -c "import marimo, cv2, openslide, gdrive_fsspec; print('env ready')" || exit 1
 
 cd "$HOME/uterus_tmb" || exit 1
