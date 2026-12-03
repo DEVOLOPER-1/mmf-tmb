@@ -2450,7 +2450,11 @@ def _(WORK_DIR):
 
         def _write(self, bump=False):
             self.state["updated"] = time.time()
-            tmp = self.json_path.with_suffix(".json.tmp")
+            # Unique per process+thread: forked slide workers each hold this object, and a
+            # shared "progress.json.tmp" let one worker's os.replace hit a file another had
+            # already moved, raising FileNotFoundError and failing an otherwise good slide.
+            _sfx = f"{os.getpid()}.{threading.get_ident()}"
+            tmp = self.json_path.with_name(f".{self.json_path.name}.{_sfx}.tmp")
             tmp.write_text(json.dumps(self.state, indent=1))
             os.replace(tmp, self.json_path)
 
@@ -2496,15 +2500,19 @@ th{{background:#f4f4f4}}
 <table><tr><th>slide</th><th>status</th><th>tiles</th><th>s / error</th></tr>{rows}</table>
 <p style="color:#888;font-size:11px;margin-top:14px">updated {time.strftime('%Y-%m-%d %H:%M:%S')} - auto-refreshes every 20 s</p>
 </body></html>"""
-            self.html_path.write_text(html)
+            _h = self.html_path.with_name(f".{self.html_path.name}.{_sfx}.tmp")
+            _h.write_text(html)
+            os.replace(_h, self.html_path)
 
-            self.txt_path.write_text(
+            _pp = self.txt_path.with_name(f".{self.txt_path.name}.{_sfx}.tmp")
+            _pp.write_text(
                 f"{self.state['done']}/{self.total_jobs} done | failed {self.state['failed']} | "
                 f"tiles {self.state['tiles_kept']:,} | {self.state.get('slides_per_min', 0)} slides/min | "
                 f"{self.state.get('throughput_mb_s', 0)} MB/s | ETA {self._eta_txt()} | "
                 f"now: {(self.state['current'] or {}).get('key', '-')} "
                 f"[{(self.state['current'] or {}).get('stage', '')}]\n"
             )
+            os.replace(_pp, self.txt_path)
 
     return (ProgressTracker,)
 
