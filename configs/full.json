@@ -1,7 +1,9 @@
 {
  "cohorts": [
   "TCGA-UCEC",
-  "TCGA-UCS"
+  "TCGA-UCS",
+  "TCGA-CESC",
+  "TCGA-OV"
  ],
  "storage": "Google Drive (Molab)",
  "drive_root_id": "1lrkoVtcmT1uKwNGVqvAV6HxKWMWg70x6",
