@@ -42,6 +42,38 @@ fi
 "$ENV/bin/python" -c "import marimo, cv2, openslide, gdrive_fsspec; print('env ready')" || exit 1
 
 cd "$HOME/uterus_tmb" || exit 1
-export UTERUS_CONFIG="${1:-$HOME/uterus_tmb/configs/drive_ucs.json}"
+export UTERUS_CONFIG="${1:-$HOME/uterus_tmb/configs/full.json}"
 echo "config: $UTERUS_CONFIG"
-exec "$ENV/bin/python" -m marimo export html notebooks/01_wsi_tiling.py -o "$WORK/report.html"
+
+# Live progress from the compute node: serve the notebook's local dashboard dir and
+# open a quick tunnel. The URL is written to NFS so it can be read from any login node,
+# and also echoed. If Cloudflare refuses (rate limit from cluster egress), the Cloudflare
+# status file the notebook pushes to Drive remains the fallback.
+TUNNEL_URL=""
+if [ -x "$HOME/bin/cloudflared" ]; then
+  ( cd "$WORK" && setsid nohup python3 -m http.server 8765 --bind 127.0.0.1 \
+      > "$WORK/dashboard_http.log" 2>&1 < /dev/null & )
+  ( setsid nohup "$HOME/bin/cloudflared" tunnel --no-autoupdate --protocol http2 \
+      --url http://127.0.0.1:8765 > "$WORK/dashboard_tunnel.log" 2>&1 < /dev/null & )
+  for _ in $(seq 1 20); do
+    TUNNEL_URL=$(grep -oE "https://[a-z0-9-]+\.trycloudflare\.com" "$WORK/dashboard_tunnel.log" 2>/dev/null | head -1)
+    [ -n "$TUNNEL_URL" ] && break
+    sleep 3
+  done
+  if [ -n "$TUNNEL_URL" ]; then
+    echo "$TUNNEL_URL" > "$HOME/uterus_tmb/logs/tunnel_${SLURM_JOB_ID}.url"
+    echo "DASHBOARD_URL=${TUNNEL_URL}/dashboard.html"
+  else
+    echo "DASHBOARD_URL=unavailable (see $WORK/dashboard_tunnel.log)"
+    echo "unavailable" > "$HOME/uterus_tmb/logs/tunnel_${SLURM_JOB_ID}.url"
+  fi
+fi
+
+"$ENV/bin/python" -m marimo export html notebooks/01_wsi_tiling.py -o "$WORK/report.html"
+rc=$?
+
+# Outputs are on Drive; the slide and its tars are disposable on node-local /tmp.
+rm -rf "$WORK/wsi_download" "$WORK/wsi_out" 2>/dev/null
+echo "finished $(date) rc=$rc"
+du -sh "$WORK" 2>/dev/null || true
+exit $rc
