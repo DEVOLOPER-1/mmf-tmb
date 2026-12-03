@@ -481,21 +481,24 @@ def prune_empty_slide_folders(fs, slides_path) -> int:
         return 0
     DRIVE_PREWARMED_PARENTS.discard(norm)
     gdrive_prewarm_children(fs, norm, folder_id)
-    files = gdrive_list_all(
-        fs,
-        "mimeType != 'application/vnd.google-apps.folder' and trashed = false",
-        "parents",
-    )
-    if not files:  # listing failed or Drive looks empty: refuse to guess
+    # Scoped to this slides/ folder's children, in batches of 40 ids. An unscoped
+    # "every file in Drive" query hung for ~25 min on a large Drive.
+    prefix0 = norm + "/"
+    ids = [
+        fid for path, fid in DRIVE_ID_CACHE.items()
+        if path.startswith(prefix0) and "/" not in path[len(prefix0):]
+    ]
+    if not ids:
         return 0
-    non_empty = {par for f in files for par in (f.get("parents") or [])}
+    non_empty: set[str] = set()
+    for i in range(0, len(ids), 40):
+        clause = " or ".join(f"'{x}' in parents" for x in ids[i : i + 40])
+        for f in gdrive_list_all(fs, f"({clause}) and trashed = false", "parents"):
+            non_empty.update(f.get("parents") or [])
     prefix = norm + "/"
     n = 0
     for path, fid in list(DRIVE_ID_CACHE.items()):
         if not path.startswith(prefix) or "/" in path[len(prefix):] or fid in non_empty:
-            continue
-        kids = gdrive_list_all(fs, f"'{fid}' in parents and trashed = false", "id")
-        if kids:  # a subfolder, or a file the bulk query missed
             continue
         retry_fs_op(
             lambda fid=fid: fs.srv.files()
