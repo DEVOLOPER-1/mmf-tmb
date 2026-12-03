@@ -310,6 +310,7 @@ class ProgressTracker:
 
     def _write(self, bump=False):
         self.state["updated"] = time.time()
+        self._recalc()  # keep elapsed/ETA live even before the first slide finishes
         _sfx = f"{os.getpid()}.{threading.get_ident()}"
         tmp = self.json_path.with_name(f".{self.json_path.name}.{_sfx}.tmp")
         tmp.write_text(json.dumps(self.state, indent=1))

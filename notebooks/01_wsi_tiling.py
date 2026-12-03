@@ -2443,7 +2443,8 @@ def _(
             print(f"  [dashboard push failed: {_e}]", flush=True)
 
     # ---------- fetchers ----------
-    IDC_DOWNLOAD_TIMEOUT_S = 900  # a blocked IDC bucket must fail a slide, not wedge the job
+    IDC_DOWNLOAD_TIMEOUT_S = 300  # generous for a ~250 MB series; must fail, not wedge
+    IDC_LOCK_WAIT_S = 1800  # wait this long for the single IDC download slot
     def _fetch_gdc(job, dl_dir):
         return gdc_download_single(
             job, dl_dir, gdc_bin=gdc_bin, prefer_gdc_client=_use_gdc,
@@ -2470,16 +2471,44 @@ def _(
                 except BaseException as _exc:  # surface inside the worker, not a silent thread
                     _err.append(_exc)
 
-            _t = threading.Thread(target=_pull, daemon=True)
-            _t.start()
-            _t.join(IDC_DOWNLOAD_TIMEOUT_S)
-            if _t.is_alive():
-                raise TimeoutError(
-                    f"IDC download exceeded {IDC_DOWNLOAD_TIMEOUT_S}s for {job['id']} "
-                    f"(no bytes: check egress to the IDC S3/GCS buckets from this node)"
-                )
-            if _err:
-                raise _err[0]
+            # idc-index is NOT safe to call concurrently from forked workers: five workers
+            # downloading at once wedged the whole job (39+ min, zero bytes, no exception,
+            # while one worker finished two slides in 40 s each). Serialize with a
+            # cross-process lock so each download happens alone; tiling still runs in
+            # parallel because the lock is released before the slide is processed.
+            import fcntl
+
+            _lock_path = Path(dl_dir) / ".idc_download.lock"
+            _lock_path.parent.mkdir(parents=True, exist_ok=True)
+            _lf = open(_lock_path, "w")
+            _deadline = time.time() + IDC_LOCK_WAIT_S
+            while True:
+                try:
+                    fcntl.flock(_lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.time() > _deadline:
+                        _lf.close()
+                        raise TimeoutError(
+                            f"waited {IDC_LOCK_WAIT_S}s for the IDC download slot for {job['id']}"
+                        )
+                    time.sleep(2)
+            try:
+                _t = threading.Thread(target=_pull, daemon=True)
+                _t.start()
+                _t.join(IDC_DOWNLOAD_TIMEOUT_S)
+                if _t.is_alive():
+                    raise TimeoutError(
+                        f"IDC download exceeded {IDC_DOWNLOAD_TIMEOUT_S}s for {job['id']} "
+                        f"(no bytes: the series never arrived from the IDC buckets)"
+                    )
+                if _err:
+                    raise _err[0]
+            finally:
+                try:
+                    fcntl.flock(_lf, fcntl.LOCK_UN)
+                finally:
+                    _lf.close()
             _hits = list(_dest.rglob("*.dcm"))
         if not _hits:
             raise RuntimeError(f"IDC returned no DICOM for {job['id']}")
