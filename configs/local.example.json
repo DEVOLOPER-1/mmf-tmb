@@ -1,0 +1,14 @@
+{
+ "cohorts": ["TCGA-UCEC"],
+ "storage": "local folder (laptop)",
+ "overwrite": "skip existing (resume)",
+ "slide_limit": 3,
+ "max_gb": 20,
+ "gdc_processes": 1,
+ "workers": 2,
+ "time_budget_hours": 2,
+ "local_root": "~/uterus_tmb_data",
+ "work_dir": "~/uterus_tmb/scratch",
+ "dashboard_every": 1,
+ "config_json": ""
+}

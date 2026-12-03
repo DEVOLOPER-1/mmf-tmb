@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+message: "If you use this code, cite it as below."
+title: "Multi-Model Fusion for Continuous Tumor Mutational Burden Regression from Endometrial Cancer Whole-Slide Images"
+abstract: "Preprocessing pipeline and cohort manifests for predicting tumor mutational burden from whole-slide images and RNA-seq in TCGA-UCEC."
+type: software
+version: 0.8.0
+date-released: 2026-12-03
+license: MIT
+repository-code: "https://github.com/DEVOLOPER-1/mmf-tmb"
+keywords:
+  - computational pathology
+  - whole-slide imaging
+  - tumor mutational burden
+  - endometrial cancer
+  - multimodal learning
+authors:
+  - family-names: Mohamed
+    given-names: Youssef
+    affiliation: "Zewail City of Science and Technology"
+  - family-names: Mourad
+    given-names: Mohamed
+    affiliation: "Zewail City of Science and Technology"
+references:
+  - type: dataset
+    title: "Manual tumor annotations in TCGA"
+    authors:
+      - family-names: Loeffler
+        given-names: "C."
+      - family-names: Kather
+        given-names: "J. N."
+    doi: 10.5281/zenodo.5320076
+    year: 2021

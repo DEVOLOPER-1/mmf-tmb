@@ -1,0 +1,39 @@
+# environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+__marimo__/
+
+# run artefacts
+*.log
+logs/
+wandb/
+runs/
+*.html
+!docs/**/*.html
+
+# data: lives on Drive, never here
+data/
+uterus_tmb_data/
+*.svs
+*.ndpi
+*.dcm
+*.npy
+*.parquet
+*.tar
+*.tar.gz
+*.zip
+!cohort_manifests/*.txt
+
+# local config with machine paths
+configs/hpc.json
+configs/local.json
+
+# editors and caches
+.idea/
+.vscode/
+.ruff_cache/
+.pytest_cache/
+.DS_Store

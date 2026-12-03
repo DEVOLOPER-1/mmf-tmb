@@ -1,0 +1,31 @@
+# Notebooks
+
+Each file is a marimo app. Numbering is the order a run goes in.
+
+| File | Does | State |
+|---|---|---|
+| `01_wsi_tiling.py` | builds the job list from the manifests, downloads each slide, tiles and QC-filters it, writes `tiles.tar` plus `tile_index.parquet`, uploads, deletes the source | working, tested on one CPTAC series end to end |
+| `02_features.py` | tile features for the MIL and tabular heads | not written |
+| `03_baselines.py` | the fixed regressor set on the assembled design matrix | not written |
+| `04_selection.py` | gene and pathology feature selection, the comparison the meeting settled on | not written |
+
+Run them from the repo root so the relative config paths resolve:
+
+```bash
+marimo edit notebooks/01_wsi_tiling.py
+```
+
+Batch runs read their config from `$UTERUS_CONFIG` and use `marimo export html` (see the
+runbook in `docs/`). Configuration keys are the ones in `configs/hpc.example.json`:
+
+| Key | Meaning |
+|---|---|
+| `cohorts` | which sources to process: `TCGA-UCEC`, `TCGA-UCS`, `TCGA-CESC`, `TCGA-OV`, `CPTAC-UCEC`, `PAN-CANCER` |
+| `storage` | `local folder (HPC)`, `Google Drive (Molab)`, or the local laptop option |
+| `overwrite` | `skip existing (resume)` or `overwrite existing` |
+| `slide_limit` | cap on slides this run, 0 for no cap |
+| `max_gb` | stop before this many GB of downloads, 0 for no cap |
+| `workers` | slide workers. Capped at 8 on the cluster |
+| `time_budget_hours` | stop cleanly before the wall clock runs out |
+| `gdc_processes` | parallel `gdc-client` downloads |
+| `dashboard_every` | slides between `dashboard.html` pushes |
