@@ -31,7 +31,7 @@ v7. The 486 have an older `slide_meta.json` schema that lacks `slide_key`, `coho
 ```
 processed/
 ├── dataset_index.parquet            one row per patient: tiles, labels, paths
-├── dataset_index_slides.parquet     one row per slide: geometry, QC, counts
+├── dataset_index_slides.parquet     one row per slide: geometry, QC, counts, patient TMB
 ├── tiling_config.json               settings used for this tile set, plus fingerprint
 ├── rnaseq/                          TCGA-UCEC STAR counts (v6, 486 patients)
 │   ├── expression_counts.npy        float32 [486, 60660]
@@ -130,20 +130,52 @@ slow enough to starve a data loader.
 
 ## Labels
 
-`dataset_index.parquet` carries `tmb`, `tmb_unit` and `tmb_estimator` where a label exists.
+Labels sit on the patient and are repeated on every slide row, so a tile loader can read pixels and
+target from one record.
 
-| cohort | labelled patients | estimator |
-|---|---:|---|
-| TCGA-UCEC | 486 | PanCanAtlas 2018 `TMB_NONSYNONYMOUS` |
-| CPTAC-UCEC | 238 | non-synonymous count from GDC CPTAC-3 masked MAF, divided by 30 Mb |
-| TCGA-CESC | 0 | not in this folder |
-| TCGA-OV | 0 | not in this folder |
-| TCGA-UCS | 0 | not in this folder |
+| cohort | patients | labelled | TMB basis | unlabelled |
+|---|---:|---:|---|---:|
+| TCGA-UCEC | 545 | 534 | PanCanAtlas 517, GDC recount 17 | 11 |
+| TCGA-CESC | 307 | 298 | PanCanAtlas 291, GDC recount 7 | 9 |
+| TCGA-OV | 590 | 537 | PanCanAtlas 523, GDC recount 14 | 53 |
+| TCGA-UCS | 57 | 57 | PanCanAtlas 57 | 0 |
+| CPTAC-UCEC | 238 | 238 | CPTAC WES MAF recount 238 | 0 |
 
-The two estimators are not interchangeable. PanCanAtlas values come from the consortium's own
-mutation calls and callable territory; the CPTAC column is a MAF recount over an assumed 30 Mb
-territory. Training on both without re-deriving them on a common basis lets a model learn cohort
-identity instead of biology.
+1,664 of 1,737 patients carry a label, which covers 2,003 of the 2,076 slides.
+
+Three bases are in play, and `tmb_estimator` names the one used for each row:
+
+- `tcga_pancan_atlas_2018(TMB_NONSYNONYMOUS)`, 1,388 patients. Consortium MC3 calls over the
+  consortium's own callable territory. Pulled from the cBioPortal study API and checked against the
+  previous UCEC table: all 474 overlapping values match to six decimals.
+- `tcga_gdc_masked_maf_30Mb`, 38 patients. These are cases added to TCGA after the 2018 atlas, so
+  they have no PanCanAtlas row. Counted from the GDC masked MAF (MuTect2) as non-synonymous
+  variants divided by an assumed 30 Mb territory.
+- `cptac_wes_masked_maf_30Mb`, 238 patients. Same recount on CPTAC WES MAFs, one aliquot per
+  patient taken by maximum non-synonymous count rather than summed, since some patients have two.
+
+The 38 GDC rows are 2.7% of the TCGA patients. Mixing them with the atlas rows puts two callers in
+one column, so a model trained on `tmb` without filtering can pick up caller behaviour. Either
+restrict to `tmb_estimator == "tcga_pancan_atlas_2018(TMB_NONSYNONYMOUS)"`, or recompute every
+cohort on the GDC basis and accept that the values will shift away from published PanCanAtlas
+numbers.
+
+73 patients carry no label: 11 TCGA-UCEC, 9 TCGA-CESC, 53 TCGA-OV. They have no WES in public data,
+so no TMB can be derived without new sequencing.
+
+TMB distribution per cohort, for a quick plausibility check:
+
+| cohort | median | maximum | share at or above 10 mut/Mb |
+|---|---:|---:|---:|
+| TCGA-UCEC | 2.53 | 861.9 | 35.8% |
+| CPTAC-UCEC | 2.35 | 508.7 | 35.3% |
+| TCGA-CESC | 2.83 | 379.2 | 10.4% |
+| TCGA-UCS | 1.57 | 122.4 | 3.5% |
+| TCGA-OV | 1.87 | 63.4 | 0.9% |
+
+The UCEC and CPTAC figures agree closely on the clinical threshold, which is the expected result
+for two uterine cohorts. OV is a serous cancer with few mutations per megabase, so its 0.9% is
+normal rather than a defect.
 
 ## Known gaps
 

@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 """Rebuild processed/dataset_index*.parquet and tiling_config.json from the artefacts on Drive.
 
-Reads one slide_meta.json per slide (the completion marker), so it describes what is actually
-in the tile tree rather than what a manifest hoped for. Labels are joined from the v6 UCEC index
-(PanCanAtlas TMB) and from GDC CPTAC-3 masked MAFs (CPTAC TMB).
+Reads one slide_meta.json per slide (the completion marker), so the index describes the tile tree
+rather than a manifest's intent. Labels come from three named bases:
+
+  tcga_pancan_atlas_2018(TMB_NONSYNONYMOUS)  cBioPortal study API, covers most TCGA patients
+  tcga_gdc_masked_maf_30Mb                   GDC masked MAF recount for TCGA cases absent from
+                                             the atlas (MuTect2 calls / assumed 30 Mb)
+  cptac_wes_masked_maf_30Mb                  same recount on CPTAC WES MAFs
 
 Usage:
-    export GDRIVE_CREDENTIALS=~/.google_workspace_mcp/credentials/<you>.json
+    export GDRIVE_CREDENTIALS=~/.google_workspace_mcp/credentials/<account>.json
     export DRIVE_SLIDES_FOLDER_ID=<...>/processed/wsi_tiles/<tile dir>/slides
     python scripts/rebuild_dataset_index.py --out ./rebuilt
 
-    # optionally also replace the files in Drive:
-    python scripts/rebuild_dataset_index.py --out ./rebuilt --upload --processed-folder-id <id>
+Flags: --skip-cptac, --skip-gdc-fallback for a faster inventory-only rebuild.
 """
 from __future__ import annotations
 
@@ -36,7 +39,14 @@ SCOPES_TIMEOUT = 180
 NONSYN = {"Missense_Mutation", "Nonsense_Mutation", "Frame_Shift_Del", "Frame_Shift_Ins",
           "In_Frame_Del", "In_Frame_Ins", "Splice_Site", "Translation_Start_Site",
           "Nonstop_Mutation", "Splice_Region"}
-TERRITORY_MB = 30.0  # assumption for the CPTAC WES callable region; state it wherever TMB is used
+TERRITORY_MB = 30.0  # assumed WES callable region for both recount bases; state it downstream
+
+PAN_CAN_ATLAS = {"TCGA-UCEC": "ucec_tcga_pan_can_atlas_2018",
+                 "TCGA-CESC": "cesc_tcga_pan_can_atlas_2018",
+                 "TCGA-OV": "ov_tcga_pan_can_atlas_2018",
+                 "TCGA-UCS": "ucs_tcga_pan_can_atlas_2018"}
+SAMPLE_ATTRS = ["TMB_NONSYNONYMOUS", "MSI_SCORE_MANTIS", "MSI_SENSOR_SCORE"]
+PATIENT_ATTRS = ["SUBTYPE", "OS_MONTHS", "OS_STATUS"]
 
 TILING_CONFIG = {
     "tile_px": 256, "target_mpp": 0.5, "jpeg_quality": 95, "thumb_max_px": 2048,
@@ -77,7 +87,7 @@ class Drive:
         out, token = [], None
         while True:
             q = urllib.parse.quote(f"'{folder_id}' in parents and trashed=false")
-            r = self.api(f"/files?q={q}&fields=nextPageToken,files(id,name,mimeType,size)"
+            r = self.api(f"/files?q={q}&fields=nextPageToken,files(id,name,mimeType)"
                          f"&pageSize=1000" + (f"&pageToken={token}" if token else ""))
             out += r["files"]
             token = r.get("nextPageToken")
@@ -118,56 +128,107 @@ def fetch_slide_metas(drive: Drive, slides_folder: str, workers: int = 24) -> li
     return metas
 
 
-# ---------------------------------------------------------------- CPTAC labels (GDC)
-def cptac_tmb_from_gdc() -> dict[str, dict]:
+# ---------------------------------------------------------------- label sources
+def maf_rows(text: str) -> list[dict]:
+    lines = text.splitlines()
+    start = next((i for i, l in enumerate(lines) if l.startswith("Hugo_Symbol")), None)
+    return [] if start is None else list(
+        csv.DictReader(io.StringIO("\n".join(lines[start:])), delimiter="\t"))
+
+
+def pancan_labels() -> dict[str, dict]:
+    """PanCanAtlas TMB per patient, from the cBioPortal study API."""
+    def attr(study: str, a: str, dtype: str) -> list[dict]:
+        out, page = [], 0
+        while True:
+            url = (f"https://www.cbioportal.org/api/studies/{study}/clinical-data?"
+                   + urllib.parse.urlencode({"clinicalDataType": dtype, "attributeId": a,
+                                             "projection": "SUMMARY", "pageSize": 10000,
+                                             "pageNumber": page}))
+            rows = json.loads(urllib.request.urlopen(url, timeout=SCOPES_TIMEOUT).read())
+            out += rows
+            if len(rows) < 10000:
+                return out
+            page += 1
+
+    labels: dict[str, dict] = {}
+    for cohort, study in PAN_CAN_ATLAS.items():
+        samples: dict[str, dict] = collections.defaultdict(dict)
+        for a in SAMPLE_ATTRS:
+            for r in attr(study, a, "SAMPLE"):
+                samples[r["patientId"]].setdefault(r["sampleId"], {})[a] = r["value"]
+        pat: dict[str, dict] = collections.defaultdict(dict)
+        for a in PATIENT_ATTRS:
+            for r in attr(study, a, "PATIENT"):
+                pat[r["patientId"]][a] = r["value"]
+        for pid, sm in samples.items():
+            with_tmb = {s: v for s, v in sm.items()
+                        if v.get("TMB_NONSYNONYMOUS") not in (None, "", "NA")}
+            if not with_tmb:
+                continue
+            # Prefer a primary aliquot that carries a value: matching "-01" alone misses -01A/-01B.
+            prim = [s for s in with_tmb if s.split("-")[-1].startswith("01")] or list(with_tmb)
+            chosen = sorted(prim)[0]
+            labels[pid] = {"cohort": cohort, "tmb": float(with_tmb[chosen]["TMB_NONSYNONYMOUS"]),
+                           "tmb_estimator": "tcga_pancan_atlas_2018(TMB_NONSYNONYMOUS)",
+                           "tmb_sample_id": chosen,
+                           "msi_mantis": with_tmb[chosen].get("MSI_SCORE_MANTIS") or None,
+                           "msi_sensor": with_tmb[chosen].get("MSI_SENSOR_SCORE") or None,
+                           "subtype": pat[pid].get("SUBTYPE"),
+                           "os_months": pat[pid].get("OS_MONTHS"),
+                           "os_status": pat[pid].get("OS_STATUS")}
+    return labels
+
+
+def gdc_files_for(project_patients: dict[str, set[str]]) -> dict[tuple[str, str], str]:
     payload = {"filters": {"op": "and", "content": [
-        {"op": "in", "content": {"field": "cases.project.project_id", "value": ["CPTAC-3"]}},
-        {"op": "in", "content": {"field": "data_type", "value": ["Masked Somatic Mutation"]}},
-        {"op": "in", "content": {"field": "cases.primary_site", "value": ["Uterus, NOS"]}}]},
-        "fields": "file_id,file_name,cases.submitter_id", "size": 500, "format": "JSON"}
+        {"op": "in", "content": {"field": "cases.project.project_id", "value": list(project_patients)}},
+        {"op": "in", "content": {"field": "data_type", "value": ["Masked Somatic Mutation"]}}]},
+        "fields": "file_id,cases.submitter_id,cases.project.project_id", "size": 6000,
+        "format": "JSON"}
     req = urllib.request.Request("https://api.gdc.cancer.gov/files",
                                  data=json.dumps(payload).encode(),
                                  headers={"Content-Type": "application/json"})
-    hits = json.loads(urllib.request.urlopen(req, timeout=180).read())["data"]["hits"]
+    hits = json.loads(urllib.request.urlopen(req, timeout=SCOPES_TIMEOUT).read())["data"]["hits"]
+    return {(h["cases"][0]["project"]["project_id"], h["cases"][0]["submitter_id"]): h["file_id"]
+            for h in hits
+            if h["cases"][0]["submitter_id"] in project_patients.get(
+                h["cases"][0]["project"]["project_id"], set())}
 
-    def rows_of(text: str) -> list[dict]:
-        lines = text.splitlines()
-        start = next((i for i, l in enumerate(lines) if l.startswith("Hugo_Symbol")), None)
-        return [] if start is None else list(
-            csv.DictReader(io.StringIO("\n".join(lines[start:])), delimiter="\t"))
 
-    def fetch(h):
+def gdc_counts(files: dict[tuple[str, str], str], workers: int = 6) -> dict[str, list[int]]:
+    """submitter_id -> list of non-synonymous counts, one entry per MAF file."""
+    def one(item):
+        (_project, pid), fid = item
         for attempt in range(4):
             try:
                 raw = urllib.request.urlopen(
-                    f"https://api.gdc.cancer.gov/data/{h['file_id']}", timeout=240).read()
+                    f"https://api.gdc.cancer.gov/data/{fid}", timeout=300).read()
                 txt = (gzip.decompress(raw).decode("utf-8", "ignore") if raw[:2] == b"\x1f\x8b"
                        else raw.decode("utf-8", "ignore"))
-                rs = rows_of(txt)
-                return (h["cases"][0]["submitter_id"], len(rs),
-                        sum(1 for r in rs if (r.get("Variant_Classification") or "").strip() in NONSYN))
+                rs = maf_rows(txt)
+                return pid, sum(1 for r in rs
+                                if (r.get("Variant_Classification") or "").strip() in NONSYN)
             except Exception:
                 time.sleep(2 * (attempt + 1))
-        return h["cases"][0]["submitter_id"], -1, -1
+        return pid, -1
 
-    per_patient: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
-    with cf.ThreadPoolExecutor(max_workers=6) as ex:  # GDC resets connections above ~8
-        for pid, total, nonsyn in ex.map(fetch, hits):
-            if nonsyn >= 0:
-                per_patient[pid].append((total, nonsyn))
+    per: dict[str, list[int]] = collections.defaultdict(list)
+    with cf.ThreadPoolExecutor(max_workers=workers) as ex:  # GDC resets connections above ~8
+        for pid, ns in ex.map(one, files.items()):
+            if ns >= 0:
+                per[pid].append(ns)
+    return per
 
-    out = {}
-    for pid, v in per_patient.items():
-        # several aliquots per patient: take the largest, never the sum (that double counts)
-        total, nonsyn = max(v, key=lambda t: t[1])
-        out[pid] = {"nonsyn_total": nonsyn, "variants_total": total,
-                    "tmb_mut_per_mb": round(nonsyn / TERRITORY_MB, 3),
-                    "tmb_estimator": "cptac_wes_masked_maf_30Mb"}
-    return out
+
+def recount_label(ns: int, estimator: str, cohort: str) -> dict:
+    return {"cohort": cohort, "tmb": round(ns / TERRITORY_MB, 3), "tmb_estimator": estimator,
+            "tmb_sample_id": None, "msi_mantis": None, "msi_sensor": None, "subtype": None,
+            "os_months": None, "os_status": None}
 
 
 # ---------------------------------------------------------------- build
-def build(metas: list[dict], v6_index: dict[str, dict], cptac: dict[str, dict]):
+def build(metas: list[dict], labels: dict[str, dict]):
     for m in metas:
         f = m["_folder"]
         m["cohort_r"] = m.get("cohort") or (f.split("__")[0] if "__" in f else "TCGA-UCEC")
@@ -175,24 +236,24 @@ def build(metas: list[dict], v6_index: dict[str, dict], cptac: dict[str, dict]):
 
     slides = []
     for m in metas:
-        n_c = int(m.get("n_candidates") or 0)
-        n_k = int(m.get("n_kept") or 0)
+        n_c, n_k = int(m.get("n_candidates") or 0), int(m.get("n_kept") or 0)
+        lab = labels.get(m["pid_r"], {})
         slides.append({
             "slide_key": m["_folder"], "patient_id": m["pid_r"], "cohort": m["cohort_r"],
             "slide_dir": f"wsi_tiles/tile256_mpp0.50_jpg95_tum50/slides/{m['_folder']}",
             "n_candidates": n_c, "n_kept": n_k,
             "reject_rate": round(1 - (n_k / n_c), 4) if n_c else None,
-            "tiles_tar_bytes": int(m.get("tar_bytes") or 0),
-            "tile_px": int(m.get("tile_px") or 0),
+            "tiles_tar_bytes": int(m.get("tar_bytes") or 0), "tile_px": int(m.get("tile_px") or 0),
             "target_mpp": float(m.get("target_mpp") or 0),
             "effective_mpp": float(m.get("effective_mpp") or 0),
             "mpp_source": m.get("mpp_source"),
             "tumor_annot_status": m.get("tumor_annot_status"),
-            "tumor_annotated": bool(m.get("tumor_annotated")),
-            "reader": m.get("reader"), "source_backend": m.get("source_backend"),
-            "source_id": m.get("source_id"), "seconds": float(m.get("seconds") or 0),
-            "pipeline_version": m.get("pipeline_version"),
+            "tumor_annotated": bool(m.get("tumor_annotated")), "reader": m.get("reader"),
+            "source_backend": m.get("source_backend"), "source_id": m.get("source_id"),
+            "seconds": float(m.get("seconds") or 0), "pipeline_version": m.get("pipeline_version"),
             "config_fingerprint": m.get("config_fingerprint"),
+            "tmb": lab.get("tmb"), "tmb_unit": "mut/Mb" if lab else None,
+            "tmb_estimator": lab.get("tmb_estimator"),
         })
 
     by_patient: dict[str, list[dict]] = collections.defaultdict(list)
@@ -201,7 +262,8 @@ def build(metas: list[dict], v6_index: dict[str, dict], cptac: dict[str, dict]):
 
     patients = []
     for pid, grp in by_patient.items():
-        row = {
+        lab = labels.get(pid, {})
+        patients.append({
             "patient_id": pid, "cohort": grp[0]["cohort"], "n_slides": len(grp),
             "slide_keys": ";".join(sorted(g["slide_key"] for g in grp)),
             "slide_dirs": ";".join(sorted(g["slide_dir"] for g in grp)),
@@ -210,23 +272,17 @@ def build(metas: list[dict], v6_index: dict[str, dict], cptac: dict[str, dict]):
             "tumor_annotated_any": any(g["tumor_annotated"] for g in grp),
             "effective_mpp": statistics.median([g["effective_mpp"] for g in grp]),
             "pipeline_version": ";".join(sorted({g["pipeline_version"] or "?" for g in grp})),
-            "tmb": None, "tmb_unit": None, "tmb_estimator": None, "subtype": None,
-            "msi_mantis": None, "os_months": None, "os_status": None,
-        }
-        if pid in v6_index:
-            v = v6_index[pid]
-            row.update({"tmb": v.get("TMB_NONSYNONYMOUS"), "tmb_unit": "mut/Mb",
-                        "tmb_estimator": "tcga_pancan_atlas_2018(TMB_NONSYNONYMOUS)",
-                        "subtype": v.get("SUBTYPE"), "msi_mantis": v.get("MSI_SCORE_MANTIS"),
-                        "os_months": v.get("OS_MONTHS"), "os_status": v.get("OS_STATUS")})
-        elif pid in cptac:
-            row.update({"tmb": cptac[pid]["tmb_mut_per_mb"], "tmb_unit": "mut/Mb",
-                        "tmb_estimator": cptac[pid]["tmb_estimator"]})
-        patients.append(row)
+            "tmb": lab.get("tmb"), "tmb_unit": "mut/Mb" if lab else None,
+            "tmb_estimator": lab.get("tmb_estimator"), "tmb_sample_id": lab.get("tmb_sample_id"),
+            "subtype": lab.get("subtype"), "msi_mantis": lab.get("msi_mantis"),
+            "msi_sensor": lab.get("msi_sensor"), "os_months": lab.get("os_months"),
+            "os_status": lab.get("os_status"),
+        })
 
     # infer_schema_length=None: the first rows can be all-null (reject_rate, mpp), and the
     # default sample of 100 rows then disagrees with later float values.
-    slide_df = pl.DataFrame(slides, infer_schema_length=None).sort(["cohort", "patient_id", "slide_key"])
+    slide_df = pl.DataFrame(slides, infer_schema_length=None).sort(
+        ["cohort", "patient_id", "slide_key"])
     pat_df = pl.DataFrame(patients, infer_schema_length=None).sort(["cohort", "patient_id"])
     return slide_df, pat_df
 
@@ -234,12 +290,12 @@ def build(metas: list[dict], v6_index: dict[str, dict], cptac: dict[str, dict]):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="./rebuilt")
-    ap.add_argument("--credentials", default=os.environ.get("GDRIVE_CREDENTIALS",
-                                                            "~/.google_workspace_mcp/credentials/default.json"))
+    ap.add_argument("--credentials",
+                    default=os.environ.get("GDRIVE_CREDENTIALS",
+                                           "~/.google_workspace_mcp/credentials/default.json"))
     ap.add_argument("--slides-folder-id", default=os.environ.get("DRIVE_SLIDES_FOLDER_ID"))
-    ap.add_argument("--v6-index", help="path or Drive file id of the previous per-patient index")
-    ap.add_argument("--upload", action="store_true")
-    ap.add_argument("--processed-folder-id", default=os.environ.get("DRIVE_PROCESSED_FOLDER_ID"))
+    ap.add_argument("--skip-cptac", action="store_true")
+    ap.add_argument("--skip-gdc-fallback", action="store_true")
     args = ap.parse_args()
 
     if not args.slides_folder_id:
@@ -253,18 +309,48 @@ def main():
     metas = fetch_slide_metas(drive, args.slides_folder_id)
     print(f"  {len(metas)} slides", flush=True)
 
-    v6 = {}
-    if args.v6_index:
-        raw = (drive.media(args.v6_index) if not pathlib.Path(args.v6_index).exists()
-               else pathlib.Path(args.v6_index).read_bytes())
-        v6 = {r["PATIENT_ID"]: r for r in pl.read_parquet(io.BytesIO(raw)).to_dicts()}
-        print(f"  v6 labels: {len(v6)}", flush=True)
+    print("PanCanAtlas labels via cBioPortal ...", flush=True)
+    labels = pancan_labels()
+    print(f"  {len(labels)} patients", flush=True)
 
-    print("fetching CPTAC MAFs from GDC ...", flush=True)
-    cptac = cptac_tmb_from_gdc()
-    print(f"  {len(cptac)} patients", flush=True)
+    if not args.skip_gdc_fallback:
+        need: dict[str, set[str]] = collections.defaultdict(set)
+        for m in metas:
+            f = m["_folder"]
+            c = m.get("cohort") or (f.split("__")[0] if "__" in f else "TCGA-UCEC")
+            p = m.get("patient_id") or (f.split("__")[1] if f.count("__") >= 2 else f)
+            if c in PAN_CAN_ATLAS and p not in labels:
+                need[c].add(p)
+        if need:
+            total = sum(len(v) for v in need.values())
+            print(f"GDC fallback for {total} TCGA patients missing from the atlas ...", flush=True)
+            counts = gdc_counts(gdc_files_for(dict(need)))
+            for pid, ns_list in counts.items():
+                cohort = next(c for c, ps in need.items() if pid in ps)
+                labels[pid] = recount_label(max(ns_list), "tcga_gdc_masked_maf_30Mb", cohort)
+            print(f"  {len(counts)} labelled from GDC MAFs "
+                  f"({total - len(counts)} have no public WES)", flush=True)
 
-    slide_df, pat_df = build(metas, v6, cptac)
+    if not args.skip_cptac:
+        print("CPTAC labels from GDC CPTAC-3 MAFs ...", flush=True)
+        payload = {"filters": {"op": "and", "content": [
+            {"op": "in", "content": {"field": "cases.project.project_id", "value": ["CPTAC-3"]}},
+            {"op": "in", "content": {"field": "data_type", "value": ["Masked Somatic Mutation"]}},
+            {"op": "in", "content": {"field": "cases.primary_site", "value": ["Uterus, NOS"]}}]},
+            "fields": "file_id,cases.submitter_id", "size": 600, "format": "JSON"}
+        req = urllib.request.Request("https://api.gdc.cancer.gov/files",
+                                     data=json.dumps(payload).encode(),
+                                     headers={"Content-Type": "application/json"})
+        hits = json.loads(urllib.request.urlopen(req, timeout=SCOPES_TIMEOUT).read())["data"]["hits"]
+        files = {(("CPTAC-3"), h["cases"][0]["submitter_id"]): h["file_id"] for h in hits}
+        counts = gdc_counts(files)
+        for pid, ns_list in counts.items():
+            # several aliquots per patient: max, never the sum (that double counts)
+            labels.setdefault(pid, recount_label(max(ns_list), "cptac_wes_masked_maf_30Mb",
+                                                 "CPTAC-UCEC"))
+        print(f"  {len(counts)} CPTAC patients", flush=True)
+
+    slide_df, pat_df = build(metas, labels)
     slide_df.write_parquet(out / "dataset_index_slides.parquet")
     pat_df.write_parquet(out / "dataset_index.parquet")
 
@@ -280,13 +366,9 @@ def main():
     print(slide_df.group_by("cohort").agg(
         pl.len().alias("slides"), pl.col("n_kept").sum().alias("tiles"),
         (pl.col("tiles_tar_bytes").sum() / 1e9).round(1).alias("gb")).sort("cohort"))
-    print(f"patients: {pat_df.shape[0]}, labelled: "
-          f"{pat_df.filter(pl.col('tmb').is_not_null()).shape[0]}")
-
-    if args.upload:
-        if not args.processed_folder_id:
-            ap.error("--processed-folder-id is required with --upload")
-        print("upload not implemented here: use the drive helper in the repo", flush=True)
+    print(pat_df.group_by("cohort").agg(
+        pl.len().alias("patients"),
+        pl.col("tmb").is_not_null().sum().alias("labelled")).sort("cohort"))
 
 
 if __name__ == "__main__":
