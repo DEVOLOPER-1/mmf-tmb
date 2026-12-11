@@ -109,17 +109,25 @@ be evaluated.
 
 ### Track D, maximum training samples with a clean external test
 
-Train on everything except CPTAC, keep CPTAC untouched as the external cohort.
+Train on everything except CPTAC, keep CPTAC untouched as the external cohort. A small validation
+slice is carved out of the development pool so early stopping and threshold checks do not consume
+test data or a cross-validation fold.
 
-| role | patients | TMB-high |
-|---|---:|---:|
-| development (UCEC 534, CESC 298, OV 537, UCS 57) | 1,426 | 229 |
-| external test (CPTAC-UCEC) | 238 | 84 |
+| role | patients | TMB-high | use |
+|---|---:|---:|---|
+| development (UCEC 482, CESC 268, OV 484, UCS 51) | 1,285 | 208 | 5-fold grouped CV for architecture and hyperparameters |
+| validation (UCEC 52, CESC 30, OV 53, UCS 6) | 141 | 21 | early stopping, final model selection after refit |
+| external test (CPTAC-UCEC) | 238 | 84 | touched once |
 
-Development folds are 5-fold, patient-grouped, stratified by cohort crossed with TMB class
-(280 to 292 patients per fold), so model selection uses cross-validation rather than one thin
-validation slice. The final model is refitted on all 1,426 development patients and evaluated once
-on the 238 CPTAC patients.
+Validation is 10% rather than larger because every patient there is a patient missing from training,
+and at this sample size that trade is real. The cost is that validation holds only 21 TMB-high
+patients (18 of them UCEC), so a decision threshold tuned on it would be noisy. If a threshold is
+required, derive it from the out-of-fold predictions of the five CV folds and report the validation
+threshold separately as a check.
+
+Workflow: select architecture and hyperparameters with the five folds, refit on all 1,285 development
+patients while early stopping on the 141 validation patients, then evaluate once on the 238 CPTAC
+patients.
 
 ### Which track to use
 
@@ -128,10 +136,10 @@ on the 238 CPTAC patients.
 | A | 534 (376 train, 79 val, 79 test) | 191 | CPTAC 238 | the number that is directly comparable to the published TCGA→CPTAC result |
 | B | 749 train | 214 | none, internal test splits | the ablation: does adding organs help, measured per cohort |
 | C | 1,130 to 1,426 | 122 to 229 | one cohort at a time | robustness check on cross-site transfer |
-| D | 1,426 | 229 | CPTAC 238 | **the default when the goal is the most training data plus a defensible external score** |
+| D | 1,285 train + 141 val | 208 | CPTAC 238 | **the default when the goal is the most training data plus a defensible external score** |
 
-Track D is the recommendation. It gives 3.8x the development patients of Track A's training split
-and 1.7x its positives, while CPTAC stays completely unseen. Track A remains worth reporting as the
+Track D is the recommendation. It gives 3.4x the training patients of Track A's training split and
+1.5x its positives, while CPTAC stays completely unseen. Track A remains worth reporting as the
 like-for-like comparison against Nahhas 2024 and the earlier 474-patient experiment; the two numbers
 answer different questions (how good is this cohort, versus how good is this pipeline).
 

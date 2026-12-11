@@ -57,6 +57,20 @@ def split_70_15_15(records: list[dict], rng: random.Random) -> dict[str, str]:
     return out
 
 
+def holdout(records: list[dict], frac: float, rng: random.Random) -> set[str]:
+    """Stratified holdout, used to carve validation out of the development pool."""
+    out: set[str] = set()
+    groups: dict[tuple, list[dict]] = collections.defaultdict(list)
+    for r in records:
+        groups[strat_key(r)].append(r)
+    for key, group in sorted(groups.items(), key=lambda kv: str(kv[0])):
+        group = sorted(group, key=lambda r: r["patient_id"])
+        rng.shuffle(group)
+        n = max(1, round(frac * len(group))) if len(group) >= 10 else 0
+        out.update(r["patient_id"] for r in group[:n])
+    return out
+
+
 def folds(records: list[dict], k: int, rng: random.Random) -> dict[str, int]:
     """Round-robin folds inside each stratum, so every fold keeps the class balance."""
     out: dict[str, int] = {}
@@ -154,21 +168,27 @@ def main():
               .sort(["held_out", "split"]))
 
     # ---------------- Track D: everything except CPTAC trains, CPTAC is external test
-    # This is the maximum-sample option that still leaves a clean external cohort: 1,426
-    # development patients vs 374 in Track A, with CPTAC's 238 patients never seen.
+    # Maximum-sample option that still leaves a clean external cohort. Validation is 10% of the
+    # development pool, held out for early stopping and the final refit; the remaining 90% carries
+    # the CV folds used for hyperparameters.
     dev = [r for r in recs if r["cohort"] != "CPTAC-UCEC"]
-    d_fold = folds(dev, 5, random.Random(args.seed + 3))
+    val_ids = holdout(dev, 0.10, random.Random(args.seed + 4))
+    cv_pool = [r for r in dev if r["patient_id"] not in val_ids]
+    d_fold = folds(cv_pool, 5, random.Random(args.seed + 3))
     d_rows = []
     for r in recs:
         if r["cohort"] == "CPTAC-UCEC":
             d_rows.append({**r, "track": "D_dev_all_but_cptac", "role": "external_test",
                            "split": "external_test", "fold": -1})
+        elif r["patient_id"] in val_ids:
+            d_rows.append({**r, "track": "D_dev_all_but_cptac", "role": "validation",
+                           "split": "validation", "fold": -1})
         else:
             d_rows.append({**r, "track": "D_dev_all_but_cptac", "role": "development",
                            "split": "development", "fold": d_fold[r["patient_id"]]})
     df_d = pl.DataFrame(d_rows, infer_schema_length=None).sort(["role", "cohort", "patient_id"])
     df_d.write_csv(out / "track_d_all_but_cptac_external_test.csv")
-    print("\nTrack D (max training samples, CPTAC external):")
+    print("\nTrack D (max training samples, CPTAC external, 10% validation):")
     print(df_d.group_by(["role", "cohort"]).agg(pl.len().alias("n"),
                                                 pl.col("tmb_high").sum().alias("pos"))
               .sort(["role", "cohort"]))
