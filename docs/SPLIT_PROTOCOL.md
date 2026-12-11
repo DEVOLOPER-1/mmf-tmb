@@ -53,7 +53,7 @@ described, but no per-cohort classification metric is reported for them. TCGA-CE
 gives 5 positives in a 15% test split, which is thin but reportable if the confidence interval is
 shown.
 
-## 4. The three tracks
+## 4. The tracks
 
 ### Track A, primary: development on TCGA-UCEC, external test on CPTAC-UCEC
 
@@ -106,6 +106,46 @@ number alone hides the site gap, which is exactly what the external-drop literat
 This answers a different question from Track A: how a model trained on four sites behaves on a fifth.
 It is expected to be worse and should be reported as such. OV and UCS are absent because they cannot
 be evaluated.
+
+### Track D, maximum training samples with a clean external test
+
+Train on everything except CPTAC, keep CPTAC untouched as the external cohort.
+
+| role | patients | TMB-high |
+|---|---:|---:|
+| development (UCEC 534, CESC 298, OV 537, UCS 57) | 1,426 | 229 |
+| external test (CPTAC-UCEC) | 238 | 84 |
+
+Development folds are 5-fold, patient-grouped, stratified by cohort crossed with TMB class
+(280 to 292 patients per fold), so model selection uses cross-validation rather than one thin
+validation slice. The final model is refitted on all 1,426 development patients and evaluated once
+on the 238 CPTAC patients.
+
+### Which track to use
+
+| track | development patients | TMB-high in development | external test | use it for |
+|---|---:|---:|---|---|
+| A | 534 (376 train, 79 val, 79 test) | 191 | CPTAC 238 | the number that is directly comparable to the published TCGA→CPTAC result |
+| B | 749 train | 214 | none, internal test splits | the ablation: does adding organs help, measured per cohort |
+| C | 1,130 to 1,426 | 122 to 229 | one cohort at a time | robustness check on cross-site transfer |
+| D | 1,426 | 229 | CPTAC 238 | **the default when the goal is the most training data plus a defensible external score** |
+
+Track D is the recommendation. It gives 3.8x the development patients of Track A's training split
+and 1.7x its positives, while CPTAC stays completely unseen. Track A remains worth reporting as the
+like-for-like comparison against Nahhas 2024 and the earlier 474-patient experiment; the two numbers
+answer different questions (how good is this cohort, versus how good is this pipeline).
+
+One cost of Track D is label dilution. TCGA-OV and TCGA-UCS add 594 of the 1,426 development
+patients but only 7 of the 229 positives, which drops the TMB-high base rate from 35.8% to 16.1%.
+That is acceptable for the primary continuous task and adds the domain diversity PAMA argues for.
+For the secondary TMB-high classification, either weight the classes or restrict training to
+TCGA-UCEC plus TCGA-CESC (837 patients, 222 positives) and use OV and UCS only for unsupervised
+pre-training.
+
+A second, unavoidable cost: CPTAC has no pathology tumour masks, so its tiles are tissue-only while
+90% of the UCEC tiles are tumour-filtered. The external score will therefore include a tissue-mixture
+shift that has nothing to do with biology. Pre-specify one sensitivity analysis (a UCEC subset tiled
+without annotation, compared on the same model) and report it next to the headline number.
 
 ## 5. Leakage controls
 
@@ -177,6 +217,7 @@ These are binding. Each one has a verification step, because a rule nobody check
 | `splits/track_a_ucec_development_cptac_external.csv` | patient_id, cohort, tmb, tmb_high, tmb_estimator, subtype, n_slides, track, split, fold, role |
 | `splits/track_b_pooled.csv` | same columns, split in {train, val, test, train_only} |
 | `splits/track_c_leave_one_cohort_out.csv` | same columns, plus held_out |
+| `splits/track_d_all_but_cptac_external_test.csv` | same columns; `role` is development or external_test, `fold` 0..4 for development |
 
 Regenerate with:
 

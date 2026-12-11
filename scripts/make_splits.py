@@ -153,6 +153,28 @@ def main():
                                                    pl.col("tmb_high").sum().alias("pos"))
               .sort(["held_out", "split"]))
 
+    # ---------------- Track D: everything except CPTAC trains, CPTAC is external test
+    # This is the maximum-sample option that still leaves a clean external cohort: 1,426
+    # development patients vs 374 in Track A, with CPTAC's 238 patients never seen.
+    dev = [r for r in recs if r["cohort"] != "CPTAC-UCEC"]
+    d_fold = folds(dev, 5, random.Random(args.seed + 3))
+    d_rows = []
+    for r in recs:
+        if r["cohort"] == "CPTAC-UCEC":
+            d_rows.append({**r, "track": "D_dev_all_but_cptac", "role": "external_test",
+                           "split": "external_test", "fold": -1})
+        else:
+            d_rows.append({**r, "track": "D_dev_all_but_cptac", "role": "development",
+                           "split": "development", "fold": d_fold[r["patient_id"]]})
+    df_d = pl.DataFrame(d_rows, infer_schema_length=None).sort(["role", "cohort", "patient_id"])
+    df_d.write_csv(out / "track_d_all_but_cptac_external_test.csv")
+    print("\nTrack D (max training samples, CPTAC external):")
+    print(df_d.group_by(["role", "cohort"]).agg(pl.len().alias("n"),
+                                                pl.col("tmb_high").sum().alias("pos"))
+              .sort(["role", "cohort"]))
+    print("fold sizes:",
+          dict(df_d.filter(pl.col("fold") >= 0).group_by("fold").agg(pl.len().alias("n")).sort("fold").rows()))
+
     # ---------------- integrity assertions
     for name, df in (("A", df_a), ("B", df_b)):
         dup = df.group_by("patient_id").agg(pl.struct(["track", "split"]).n_unique().alias("k"))
