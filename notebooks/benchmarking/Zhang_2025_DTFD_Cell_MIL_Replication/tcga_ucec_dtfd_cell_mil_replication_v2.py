@@ -1122,14 +1122,36 @@ def _(settings):
     # downstream cells (storage setup, REPOS, Steps A-F) reference them as globals.
     mo.stop(settings.value is None, mo.md("**Configure and press Start replication.**"))
 
-    _S = settings.value
+    # Headless (marimo export) never submits the form; UTERUS_HEADLESS=1 supplies the defaults.
+    if settings.value is None and os.environ.get("UTERUS_HEADLESS") == "1":
+        _S = {
+            "storage": "Google Drive (Molab)",
+            "source_data_root": os.environ.get("UTERUS_SOURCE_ROOT", "uterus_tmb_data"),
+            "output_drive_dest": os.environ.get("UTERUS_OUTPUT_DEST", "nature_inspired_project/phase_1"),
+            "experiment_folder_name": "Zhang_2025_DTFD_Cell_MIL_Replication",
+            "work_dir": os.environ.get("UTERUS_WORK", str(Path.home() / "dtfd_scratch")),
+            "camil_work_dir": os.environ.get("UTERUS_CAMIL_WORK", ""),
+            "slide_limit": 0,
+            "features_mode": "reuse (default: extract .h5 only for slides missing locally & on Drive)",
+            "model_variant": "DTFD-MIL",
+            "do_splitter": True,
+            "do_train": True,
+            "do_eval": True,
+            "do_upload": False,
+        }
+        print("headless config:", {k: _S[k] for k in ("source_data_root", "work_dir")}, flush=True)
+    else:
+        _S = settings.value
     STORAGE = _S["storage"]
     SOURCE_ROOT_STR = _S["source_data_root"].strip().strip("/")
     OUTPUT_DEST_STR = _S["output_drive_dest"].strip()
     EXP_FOLDER_NAME = _S["experiment_folder_name"].strip().strip("/")
-    WORK = Path(_S["work_dir"]).expanduser()
+    # headless runs point this at NFS so tiles and fold outputs survive the job
+    WORK = Path(os.environ.get("UTERUS_WORK") or _S["work_dir"]).expanduser()
     CAMIL_WORK = Path(_S["camil_work_dir"]).expanduser() if _S["camil_work_dir"].strip() else None
-    SLIDE_LIMIT = int(_S["slide_limit"]) or None
+    # headless runs set the limit from the environment; a non-zero form value still wins
+    SLIDE_LIMIT = int(_S["slide_limit"]) or (int(os.environ["UTERUS_SLIDE_LIMIT"])
+                                             if os.environ.get("UTERUS_SLIDE_LIMIT") else None)
     MODEL_VARIANT = "fusion" if _S["model_variant"].startswith("fusion") else "image_only"
     FEATURES_MODE = str(_S.get("features_mode", "reuse")).split(" ")[0]
     DO = {k[3:]: v for k, v in _S.items() if k.startswith("do_")}
@@ -1403,16 +1425,44 @@ def _(MODEL_VARIANT, REPOS, dtfd_dir, hovernet_dir, repos_dir):
 @app.cell
 def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
     # ---- Match master table to patients that already have pre-tiled shards on Drive ----
-    MASTER_TABLE_NAME = "ucec_pancan_multimodal_master_table.tsv"
-    WSI_MANIFEST_NAME = "gdc_manifest_ucec_wsi_matched.txt"
+    # renamed during the image-only cleanup; the old name carried "multimodal" in it
+    MASTER_TABLE_NAME = "ucec_pancan_master_table_labels.tsv"
+    # the tiling work renamed this manifest: same columns (id, filename, md5, size, state)
+    WSI_MANIFEST_NAME = "01_tier0_ucec_wsi_eligible.txt"
 
+    # The label table lives in cohort_manifests/; older runs kept a copy inside tcga/.
+    # One source of truth, so the fallback reads the manifest folder rather than duplicating it.
+    _master_candidates = [tcga_path / MASTER_TABLE_NAME,
+                          tcga_path.parent / "cohort_manifests" / MASTER_TABLE_NAME]
+    _master_bytes = None
+    for _cand in _master_candidates:
+        try:
+            _master_bytes = read_remote_bytes(fs, _cand)
+            print(f"master table: {_cand}", flush=True)
+            break
+        except FileNotFoundError:
+            continue
+    if _master_bytes is None:
+        raise FileNotFoundError(f"master table not found in {_master_candidates}")
     master = pl.read_csv(
-        io.BytesIO(read_remote_bytes(fs, tcga_path / MASTER_TABLE_NAME)),
+        io.BytesIO(_master_bytes),
         separator="\t",
         infer_schema_length=10000,
     )
+    _wsi_candidates = [tcga_path / WSI_MANIFEST_NAME,
+                       tcga_path.parent / "cohort_manifests" / WSI_MANIFEST_NAME]
+    _wsi_bytes = None
+    for _cand in _wsi_candidates:
+        try:
+            _wsi_bytes = read_remote_bytes(fs, _cand)
+            print(f"wsi manifest: {_cand}", flush=True)
+            break
+        except FileNotFoundError:
+            continue
+    if _wsi_bytes is None:
+        raise FileNotFoundError(f"wsi manifest not found in {_wsi_candidates}")
     wsi_manifest = pl.read_csv(
-        io.BytesIO(read_remote_bytes(fs, tcga_path / WSI_MANIFEST_NAME)),
+        io.BytesIO(_wsi_bytes),
         separator="\t",
         infer_schema_length=10000,
     )
