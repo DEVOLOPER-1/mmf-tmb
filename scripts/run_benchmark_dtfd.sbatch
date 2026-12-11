@@ -19,7 +19,7 @@ export TRACKIO_PROJECT="${TRACKIO_PROJECT:-mmf-tmb-benchmarks-live}"
 export TRACKIO_PUBLISH_SPACE="${TRACKIO_PUBLISH_SPACE:-seeker20th/mmf-tmb-trackio}"
 export TRACKIO_SPACE_SDK="${TRACKIO_SPACE_SDK:-static}"
 export UTERUS_HEADLESS=1
-export UTERUS_SLIDE_LIMIT="${UTERUS_SLIDE_LIMIT:-all}"
+export UTERUS_SLIDE_LIMIT="${UTERUS_SLIDE_LIMIT:-0}"   # 0 means no limit: use every slide
 export UTERUS_WORK="${UTERUS_WORK:-$HOME/mmf_tmb/work/dtfd}"
 export UTERUS_SPLIT_FILE="${UTERUS_SPLIT_FILE:-$HOME/mmf_tmb/splits/track_d_all_but_cptac_external_test.csv}"
 cd "$HOME/mmf_tmb" || exit 1
