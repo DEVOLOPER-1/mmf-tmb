@@ -1493,51 +1493,58 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
     ready_patients = {_patient_key(x) for x in ready_pids}
     print(f"ready patients (normalised): {len(ready_patients)}", flush=True)
 
-    j = (
-        master.filter(pl.col("PATIENT_ID").is_in(list(ready_patients)))
-        .join(
-            wsi_manifest.select(["id", "filename", "md5", "size", "state"]),
-            left_on="wsi_file_id",
-            right_on="id",
-            how="inner",
-        )
-        .filter(pl.col(TMB_COL).is_not_null())
-        .sort("PATIENT_ID")
-        .with_columns(
-            pl.col("filename").str.extract(r"^([^.]+)\.", 1).alias("FILENAME"),
-            pl.when(pl.col(TMB_COL) >= 10.0)
-            .then(pl.lit(1))
-            .otherwise(pl.lit(0))
-            .alias("TMB_binary"),
-        )
+    # Cohort comes from the split file, not from the UCEC label table: Track D is 1,285 development
+    # patients across four TCGA cohorts plus 141 validation and 238 CPTAC external patients.
+    import os as _os
+    from mmf_tmb.cohort import build_trackd as _build_trackd
+
+    _split_file = _os.environ["UTERUS_SPLIT_FILE"]
+    _index_file = _os.environ.get(
+        "UTERUS_INDEX_FILE", str(WORK.parent.parent / "manifests" / "dataset_index.parquet"))
+    _split = pl.read_csv(_split_file, infer_schema_length=10000, schema_overrides={"fold": pl.Int64})
+    _index = pl.read_parquet(_index_file)
+    _tdev, _tval, _text = _build_trackd(_split, _index)
+
+    # stage=embed feeds every role through Step A so features exist for training and for the
+    # external test; stage=train fits on the development pool only.
+    _stage = _os.environ.get("UTERUS_STAGE", "train")
+    _pool = pl.concat([_tdev, _tval, _text]) if _stage == "embed" else _tdev
+    j = _pool.select(
+        pl.col("PATIENT").alias("PATIENT_ID"),
+        pl.col("FILENAME"),
+        pl.col("FILENAME").alias("filename"),
+        pl.when(pl.col("TMB_binary") == "TMBH").then(pl.lit(1)).otherwise(pl.lit(0)).alias("TMB_binary"),
+        "FOLD",
     )
 
     if SLIDE_LIMIT is not None:
         j = j.head(SLIDE_LIMIT)
 
     label_df = (
-        j.select(
-            pl.col("PATIENT_ID").alias("long_id"),
-            "TMB_binary",
-        )
+        j.select(pl.col("PATIENT_ID").alias("long_id"), "TMB_binary")
         .unique(subset="long_id", maintain_order=True)
     )
 
+    def _upload_and_prune(_fs, _local, _remote):
+        """Upload a feature file, then drop the local copy unless UTERUS_KEEP_LOCAL=1."""
+        upload_file(_fs, _local, _remote)
+        if _os.environ.get("UTERUS_KEEP_LOCAL", "0") != "1":
+            try:
+                Path(_local).unlink()
+            except OSError:
+                pass
     jobs = {
         r["FILENAME"]: r
         for r in j.select("PATIENT_ID", "FILENAME", "filename").iter_rows(named=True)
     }
     print(
-        f"Matched pre-tiled cohort: patients={label_df.height} | "
+        f"[{_stage}] Track D cohort: dev={_tdev.height} val={_tval.height} ext={_text.height} slides | "
+        f"pool={j.height} | patients={label_df.height} | "
         f"TMBH(1)={int(label_df['TMB_binary'].sum())}, "
         f"TMBL(0)={int((label_df['TMB_binary'] == 0).sum())}",
         flush=True,
     )
     label_csv = WORK / "labels.csv"
-    # The repo's train_test_splitter.py reads usecols=["long_id", "label"], and its
-    # bare `except:` masks a column mismatch (resurfacing later as an
-    # UnboundLocalError on `df`), so write the CSV header it expects; the notebook
-    # keeps TMB_binary as the in-memory column name (used by Step E and the print above).
     label_df.rename({"TMB_binary": "label"}).write_csv(label_csv)
     return jobs, label_csv, label_df
 
