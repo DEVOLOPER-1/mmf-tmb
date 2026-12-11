@@ -1120,9 +1120,9 @@ def _(settings):
     # NOTE: these must be top-level (module-scope) assignments, NOT wrapped in a
     # function: marimo only registers top-level names as cell definitions, and the
     # downstream cells (storage setup, REPOS, Steps A-F) reference them as globals.
-    mo.stop(settings.value is None, mo.md("**Configure and press Start replication.**"))
-
     # Headless (marimo export) never submits the form; UTERUS_HEADLESS=1 supplies the defaults.
+    # The stop must live inside the else branch: placed above it, it halts the cell before the
+    # defaults are ever built, which is why the first DTFD run finished in 14 s with no work.
     if settings.value is None and os.environ.get("UTERUS_HEADLESS") == "1":
         _S = {
             "storage": "Google Drive (Molab)",
