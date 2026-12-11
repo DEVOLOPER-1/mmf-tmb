@@ -1769,7 +1769,9 @@ def _(
 ):
     # ---- Step C: KatherLab `marugoto.mil crossval` (v1.0.0-classification tag on TMBH/TMBL) ----
     mo.stop(not DO["classification"], mo.md("Step C disabled in the form."))
-    if (out_reg / "folds.pt").is_file() and not (out_cls / "folds.pt").is_file():
+    # always refresh: a folds.pt left by an earlier run indexes a different cohort size, and
+    # marugoto happily applies it, producing empty DataLoaders instead of an error about folds
+    if (out_reg / "folds.pt").is_file():
         shutil.copy2(out_reg / "folds.pt", out_cls / "folds.pt")
 
     # classification tag signature (helpers.categorical_crossval_):
