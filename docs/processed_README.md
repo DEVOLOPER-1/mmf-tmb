@@ -8,6 +8,9 @@ Counts in this document were measured on 2026-12-04 from each slide's `slide_met
 not copied from the manifests. Numbers in older versions of this file came from the v6 run and no
 longer describe the folder.
 
+How these slides are divided into training, validation and test sets is specified in
+`SPLIT_PROTOCOL.md`, with the patient-level assignments in `splits/`.
+
 ## Inventory
 
 | cohort | source | slides | patients | tiles | tile payload | slides with a tumor mask |
