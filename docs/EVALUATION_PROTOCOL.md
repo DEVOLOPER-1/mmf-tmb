@@ -144,9 +144,20 @@ missing telemetry.
 
 ```
 TRACKIO_PROJECT=mmf-tmb-benchmarks
-TRACKIO_SPACE_ID=seeker20th/mmf-tmb-trackio   # hosted dashboard; needs an HF token with write scope
-HF_TOKEN                                        # already at ~/.cache/huggingface/token on the cluster
+TRACKIO_SPACE_ID=seeker20th/mmf-tmb-trackio    # public static Space (free tier)
+TRACKIO_SPACE_SDK=static                        # 'gradio' needs a paid HF plan
+TRACKIO_PRIVATE=0                               # 1 keeps the Space closed
+HF_TOKEN                                        # at ~/.cache/huggingface/token on the cluster
 ```
+
+Dashboard: https://huggingface.co/spaces/seeker20th/mmf-tmb-trackio
+
+Two things decide that shape. Gradio Spaces on a free account fail with HTTP 402 ("hosting Gradio
+and Docker Spaces on free cpu-basic requires a PRO subscription"), so publishing uses `sdk="static"`,
+a bucket-backed snapshot that is free and is refreshed by re-running
+`scripts/sync_trackio_static.sbatch`. And because a static Space is a snapshot rather than a live
+socket, "live" here means: re-sync on a schedule, or read the local store directly with
+`sqlite3`/`trackio list` while the job runs. Both are in the protocol because both are real.
 
 Each model-fold gets one run named `<model>-f<fold>`, carrying the config that makes it
 reproducible: architecture, optimizer, learning rate, batch size, epochs, seed, and the split file.
