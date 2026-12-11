@@ -1,11 +1,11 @@
 # mmf-tmb
 
-Multi-model fusion for continuous tumor mutational burden regression from endometrial cancer
+Model fusion for continuous tumor mutational burden regression from endometrial cancer
 whole-slide images.
 
 This repository holds the preprocessing code and the cohort manifests for a study on predicting
-TMB in TCGA-UCEC. Slides are tiled and quality-filtered, RNA-seq counts are assembled into
-aligned matrices, and both modalities join one row per patient.
+TMB from histopathology alone. Slides are tiled and quality-filtered, and each patient's tiles join
+one TMB label. The input is an image and the target is a number: no other modality enters the model.
 
 Team: Youssef Mohamed and Mohamed Mourad, Zewail City of Science and Technology.
 Course: DSAI 305.
@@ -14,7 +14,7 @@ Course: DSAI 305.
 
 No data is stored in this repository, and running the code does not download data into it.
 
-Every slide, tile shard, expression matrix and checkpoint lives outside git: on the shared Drive
+Every slide, tile shard, index and checkpoint lives outside git: on the shared Drive
 folder, or in the public archives listed below. The repository tracks 18 files and 0.1 MB. The
 `.gitignore` rejects the file types those artefacts use, so a slide or a matrix cannot be
 committed by accident.
@@ -24,10 +24,9 @@ What the pipeline reads, and where it comes from:
 | Input | Source | Access |
 |---|---|---|
 | Diagnostic H&E slides (`.svs`) | GDC, project `TCGA-UCEC` | open, no dbGaP token |
-| STAR gene counts (`.tsv`) | GDC, harmonized GRCh38 / GENCODE v36 | open |
 | CPTAC uterus slides (DICOM) | NCI Imaging Data Commons, collection `cptac_ucec` | open |
 | Tumour outlines | Zenodo 5320076, doi 10.5281/zenodo.5320076 | CC BY 4.0 |
-| TMB, MSI, molecular subtype | cBioPortal, `ucec_tcga_pan_can_atlas_2018` | open |
+| TMB, MSI, molecular subtype (labels only, never inputs) | cBioPortal, `ucec_tcga_pan_can_atlas_2018` | open |
 
 Outputs are written to a directory named in the run configuration, which defaults to
 `~/uterus_tmb_data`, outside the repository. `docs/DATA_LAYOUT.md` describes the tree they land in.
@@ -41,7 +40,6 @@ Outputs are written to a directory named in the run configuration, which default
 | Tumour annotations | runs. Nine Zenodo cohort archives wired in |
 | Slurm submission | runs. `scripts/run_pipeline.sbatch`, 8 workers, wall-clock budget, progress files |
 | Baselines and models | not in this repository yet |
-| RNA-seq assembly | matrices are built and on Drive; the notebook that produced them is not here |
 
 ## Pipeline
 
@@ -87,11 +85,11 @@ a scheduler. `marimo export` runs every cell and exits.
 
 ## Cohort
 
-486 patients have one diagnostic slide, one STAR count file and a non-synonymous TMB value. 476
-of the 486 slides carry a pathologist outline; the other ten fall back to tissue-only filtering
-and are flagged `tumor_annotated = false` in `slide_meta.json`. The wider manifest holds 1,348
-eligible TCGA-UCEC slides for work that wants the extra diagnostic slides. `docs/MANIFESTS.md`
-lists every manifest with its row count and byte size.
+545 TCGA-UCEC patients have slides, and 534 of them carry a TMB label. 492 of the 545 slides carry
+a pathologist outline; the rest fall back to tissue-only filtering and are flagged
+`tumor_annotated = false` in `slide_meta.json`. The wider manifest holds 1,348 eligible TCGA-UCEC
+slides for work that wants the extra diagnostic slides. `docs/MANIFESTS.md` lists every manifest
+with its row count and byte size.
 
 ## Citation
 

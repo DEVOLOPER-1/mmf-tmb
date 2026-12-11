@@ -20,11 +20,6 @@ uterus_tmb_data/
 │   └── zenodo_5320076/                        annotation archives, one per cohort
 └── processed/
     ├── dataset_index.parquet                  77,652 B. one row per patient
-    ├── rnaseq/
-    │   ├── expression_counts.npy              117,923,168 B. float32 [486, 60660]
-    │   ├── expression_tpm.npy                 117,923,168 B. float32 [486, 60660]
-    │   ├── samples.parquet                    25,518 B. row to patient and sample id
-    │   ├── genes.parquet                      483,124 B. column to gene id and name
     │   ├── raw/                               486 original STAR .tsv files
     │   └── raw_star_counts.tar                2.05 GB. the same files in one archive
     └── wsi_tiles/
@@ -49,4 +44,4 @@ Tiles are stored per slide rather than per patient because a patient can end up 
 slide. The patient id and cohort are in the folder name and in `slide_registry.parquet`.
 
 `dataset_index.parquet` is the join point: TMB, MSI scores, molecular subtype, survival, the
-`tumor_annotated` flag, the RNA row index, and the slide folder. Read it first.
+`tumor_annotated` flag, and the slide folder. Read it first.

@@ -36,12 +36,6 @@ processed/
 ├── dataset_index.parquet            one row per patient: tiles, labels, paths
 ├── dataset_index_slides.parquet     one row per slide: geometry, QC, counts, patient TMB
 ├── tiling_config.json               settings used for this tile set, plus fingerprint
-├── rnaseq/                          TCGA-UCEC STAR counts (v6, 486 patients)
-│   ├── expression_counts.npy        float32 [486, 60660]
-│   ├── expression_tpm.npy           float32 [486, 60660]
-│   ├── samples.parquet              row index to patient and GDC file id
-│   ├── genes.parquet                column index to gene id, name, type
-│   └── raw_star_counts.tar          original GDC TSV files
 ├── progress.json                    last run's live counters
 ├── status.txt                       one-line summary plus a per-cohort line
 ├── dashboard.html                   static snapshot of the same numbers
@@ -189,8 +183,6 @@ normal rather than a defect.
   `tumor_annotated = false`. They are usable, but their tiles include stroma and normal glands.
 - Tile counts per slide range from 3 to 36,435, median 3,175. Some slides are near-empty; check
   `n_kept` before treating a slide as informative.
-- Only TCGA-UCEC has RNA-seq matrices here. The other cohorts need their own expression pull
-  before a multimodal model can use them.
 - Slide-level rejection is not uniform across scanners. `rejected_by_reason` in each
   `slide_meta.json` shows what was dropped.
 

@@ -123,8 +123,7 @@ These are binding. Each one has a verification step, because a rule nobody check
 **Fitting**
 
 - Every data-dependent transformation is fitted on training data only: stain normalisation
-  references, feature standardisation, PCA, highly-variable-gene selection for the RNA arm, tile
-  subsampling statistics, class weights, and any feature-selection step (GA, PSO, LASSO).
+  references, feature standardisation, PCA, tile subsampling statistics, class weights, and any feature-selection step (GA, PSO, LASSO).
 - With 5-fold CV, the transformation is refitted inside each fold. Fitting once on all patients,
   then cross-validating, is the most common silent leak in this literature.
 - Tile-level augmentation belongs to training folds only. No augmentation is applied before a

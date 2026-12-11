@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this code, cite it as below."
 title: "Multi-Model Fusion for Continuous Tumor Mutational Burden Regression from Endometrial Cancer Whole-Slide Images"
-abstract: "Preprocessing pipeline and cohort manifests for predicting tumor mutational burden from whole-slide images and RNA-seq in TCGA-UCEC."
+abstract: "Preprocessing pipeline and cohort manifests for predicting tumor mutational burden from whole-slide images in uterine and gynaecological cancer cohorts."
 type: software
 version: 0.8.0
 date-released: 2026-12-03
@@ -12,7 +12,7 @@ keywords:
   - whole-slide imaging
   - tumor mutational burden
   - endometrial cancer
-  - multimodal learning
+  - computational pathology
 authors:
   - family-names: Mohamed
     given-names: Youssef
