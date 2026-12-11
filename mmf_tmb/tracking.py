@@ -113,6 +113,32 @@ def ingest() -> int:
         return 0
 
 
+def publish(project: str | None = None, space_id: str | None = None,
+            sdk: str | None = None) -> str | None:
+    """Publish the local store to an HF Space. sdk='static' is free (bucket-backed snapshot).
+
+    Gradio Spaces need a PRO account (HF answers 402 for free cpu-basic), so static is the
+    default here. Re-run after more logging to refresh the snapshot.
+    """
+    tk = _trackio()
+    proj = project or os.environ.get("TRACKIO_PROJECT")
+    space = space_id or os.environ.get("TRACKIO_SPACE_ID")
+    if tk is None or not proj or not space:
+        print(f"[tracking] publish skipped (project={proj!r}, space={space!r})", flush=True)
+        return None
+    mode = sdk or os.environ.get("TRACKIO_SPACE_SDK", "static")
+    try:
+        ingest()
+        # private=False so the snapshot is readable by a supervisor; pass TRACKIO_PRIVATE=1 to keep it closed
+        private = os.environ.get("TRACKIO_PRIVATE", "0") == "1"
+        url = tk.sync(project=proj, space_id=space, sdk=mode, private=private)
+        print(f"[tracking] published {proj} -> {url} (sdk={mode})", flush=True)
+        return url
+    except Exception as exc:
+        print(f"[tracking] publish failed: {type(exc).__name__}: {exc}", flush=True)
+        return None
+
+
 _NUM = r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?"
 _PAIR = __import__("re").compile(rf"([A-Za-z][A-Za-z0-9_ ]{{0,40}}?)\s*[:=]\s*({_NUM})")
 
