@@ -88,3 +88,51 @@ def to_clini_slide(matched: pl.DataFrame) -> tuple[pl.DataFrame, pl.DataFrame]:
         subset="PATIENT", maintain_order=True)
     slide = matched.select("PATIENT", "FILENAME").unique(maintain_order=True)
     return clini, slide
+
+
+TRAIN_COHORTS = ("TCGA-CESC", "TCGA-OV", "TCGA-UCEC", "TCGA-UCS")
+
+
+def build_trackd(split: pl.DataFrame, index: pl.DataFrame,
+                 train_cohorts: tuple[str, ...] = TRAIN_COHORTS,
+                 test_cohort: str = "CPTAC-UCEC") -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame]:
+    """Build the protocol cohort from the split file and the tiled-slide index.
+
+    `index` is dataset_index.parquet: one row per patient with `slide_keys` joined by ';', listing
+    exactly the slides that were tiled. Using it prevents asking for slides that have no tiles.
+
+    Returns (development, validation, external). Development rows carry the split file's own fold
+    id, so the folds are the protocol's, not one the notebook invents. Validation is held out of
+    fitting; external is the held-out cohort and is never used for fitting or model selection.
+    """
+    split = split.with_columns(pl.col("patient_id").cast(pl.Utf8),
+                              pl.col("cohort").cast(pl.Utf8),
+                              pl.col("role").cast(pl.Utf8))
+    slides: dict[str, list[str]] = {
+        str(r["patient_id"]): [s for s in str(r["slide_keys"] or "").split(";") if s]
+        for r in index.iter_rows(named=True)
+    }
+
+    def rows_for(cohorts: tuple[str, ...], role: str) -> list[dict]:
+        out = []
+        sub = split.filter(pl.col("cohort").is_in(list(cohorts)) & (pl.col("role") == role))
+        for r in sub.iter_rows(named=True):
+            pid = r["patient_id"]
+            tmb = r.get("tmb")
+            high = str(r.get("tmb_high")).lower() in ("true", "1", "yes")
+            for s in slides.get(pid, []):
+                out.append({
+                    "PATIENT": pid,
+                    "TMB": float(tmb) if tmb not in (None, "") else None,
+                    "TMB_binary": "TMBH" if high else "TMBL",
+                    "SITE": pid.split("-")[1] if pid.startswith("TCGA") else pid.split("-")[0],
+                    "FILENAME": s,
+                    "FOLD": int(r.get("fold")) if r.get("fold") not in (None, "") else -1,
+                    "ROLE": role,
+                })
+        return out
+
+    dev = pl.DataFrame(rows_for(train_cohorts, "development"))
+    val = pl.DataFrame(rows_for(train_cohorts, "validation"))
+    ext = pl.DataFrame(rows_for((test_cohort,), "external_test"))
+    return dev, val, ext
