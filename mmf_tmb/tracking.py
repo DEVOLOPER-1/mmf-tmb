@@ -67,8 +67,8 @@ def start(model: str, fold: int | str | None = None, config: dict[str, Any] | No
         cfg["git_commit"] = "unknown"
 
     kwargs: dict[str, Any] = {"project": proj, "name": name, "config": cfg}
-    if os.environ.get("TRACKIO_SPACE_ID"):
-        kwargs["space_id"] = os.environ["TRACKIO_SPACE_ID"]
+    # Never pass space_id to init: a static Space is a frozen, read-only snapshot. Live training
+    # writes to the local (NFS-safe) store, and publish() pushes the snapshot afterwards.
     if os.environ.get("TRACKIO_DIR"):
         kwargs["dir"] = os.environ["TRACKIO_DIR"]
     _RUN = tk.init(**kwargs)
@@ -122,7 +122,9 @@ def publish(project: str | None = None, space_id: str | None = None,
     """
     tk = _trackio()
     proj = project or os.environ.get("TRACKIO_PROJECT")
-    space = space_id or os.environ.get("TRACKIO_SPACE_ID")
+    # publish-only variable: init() reads TRACKIO_SPACE_ID from the environment and would try
+    # to stream into the frozen static Space
+    space = space_id or os.environ.get("TRACKIO_PUBLISH_SPACE") or os.environ.get("TRACKIO_SPACE_ID")
     if tk is None or not proj or not space:
         print(f"[tracking] publish skipped (project={proj!r}, space={space!r})", flush=True)
         return None
