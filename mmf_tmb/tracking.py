@@ -1,0 +1,162 @@
+"""Trackio wrapper: one call shape for every benchmark run.
+
+Trackio is the tracker of record on this cluster (no slurmdbd, so job logs are the only history).
+It is optional at runtime: if it is not installed, or TRACKIO_PROJECT is unset, every function
+degrades to a no-op so a training script still runs.
+
+Environment:
+    TRACKIO_PROJECT    project name, e.g. "mmf-tmb-benchmarks"
+    TRACKIO_SPACE_ID   optional "user/space" for the hosted dashboard
+    TRACKIO_DIR        optional store dir (default ~/.cache/huggingface/trackio)
+    HF_TOKEN           needed only to publish the Space
+
+Usage:
+    from mmf_tmb import tracking
+    run = tracking.start("camil", fold=0, config={"lr": 1e-4})
+    tracking.log({"epoch": 1, "train_loss": 0.31, "val_spearman": 0.21}, step=1)
+    tracking.finish()
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from typing import Any
+
+_RUN = None
+_ENABLED = False
+
+
+def _trackio():
+    try:
+        import trackio  # noqa: F401
+        return trackio
+    except Exception:
+        return None
+
+
+def available() -> bool:
+    return _trackio() is not None and bool(os.environ.get("TRACKIO_PROJECT"))
+
+
+def start(model: str, fold: int | str | None = None, config: dict[str, Any] | None = None,
+          project: str | None = None) -> Any:
+    """Open one run per model-fold. Safe to call when tracking is unavailable."""
+    global _RUN, _ENABLED
+    tk = _trackio()
+    proj = project or os.environ.get("TRACKIO_PROJECT")
+    if tk is None or not proj:
+        _ENABLED = False
+        print(f"[tracking] disabled (trackio={tk is not None}, project={proj!r})", flush=True)
+        return None
+
+    job = os.environ.get("SLURM_JOB_ID", "local")
+    name = f"{model}-f{fold}" if fold is not None else model
+    cfg = {
+        "model": model,
+        "fold": fold,
+        "slurm_job": job,
+        "node": os.uname().nodename,
+        "python": sys.version.split()[0],
+    }
+    cfg.update(config or {})
+    try:
+        cfg["git_commit"] = subprocess.check_output(
+            ["git", "rev-parse", "--short", "HEAD"], text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        cfg["git_commit"] = "unknown"
+
+    kwargs: dict[str, Any] = {"project": proj, "name": name, "config": cfg}
+    if os.environ.get("TRACKIO_SPACE_ID"):
+        kwargs["space_id"] = os.environ["TRACKIO_SPACE_ID"]
+    if os.environ.get("TRACKIO_DIR"):
+        kwargs["dir"] = os.environ["TRACKIO_DIR"]
+    _RUN = tk.init(**kwargs)
+    _ENABLED = True
+    print(f"[tracking] run {name} -> project {proj}"
+          + (f", space {kwargs.get('space_id')}" if kwargs.get("space_id") else ""), flush=True)
+    return _RUN
+
+
+def log(metrics: dict[str, Any], step: int | None = None) -> None:
+    if not _ENABLED:
+        return
+    tk = _trackio()
+    try:
+        if step is None:
+            tk.log(metrics)
+        else:
+            tk.log({**metrics, "step": step})
+    except Exception as exc:  # never let telemetry kill a training run
+        print(f"[tracking] log failed: {type(exc).__name__}: {exc}", flush=True)
+
+
+def finish() -> None:
+    global _ENABLED, _RUN
+    if not _ENABLED:
+        return
+    try:
+        _trackio().finish()
+    except Exception as exc:
+        print(f"[tracking] finish failed: {exc}", flush=True)
+    finally:
+        _ENABLED = False
+        _RUN = None
+
+
+def ingest() -> int:
+    """Import NFS JSONL fragments so `trackio list` sees them. Returns records imported."""
+    try:
+        from trackio.fragments import import_inbox_dir
+        return int(import_inbox_dir())
+    except Exception:
+        return 0
+
+
+_NUM = r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?"
+_PAIR = __import__("re").compile(rf"([A-Za-z][A-Za-z0-9_ ]{{0,40}}?)\s*[:=]\s*({_NUM})")
+
+
+def parse_line(line: str) -> dict[str, float]:
+    """Pull `name: number` pairs out of one trainer line (per-epoch prints)."""
+    out: dict[str, float] = {}
+    for name, val in _PAIR.findall(line):
+        key = name.strip().lower().replace(" ", "_")
+        if len(key) > 48 or not key:
+            continue
+        try:
+            out[key] = float(val)
+        except ValueError:
+            continue
+    return out
+
+
+def stream(cmd, cwd=None, env=None, on_line=None, echo: bool = True):
+    """Run a subprocess line by line, echoing output and logging any numbers it prints.
+
+    Trainers in this repo (marugoto, DTFD main1.py) print per-epoch lines but write nothing to a
+    tracker, so parsing their stdout is the only way to get a live curve without editing upstream
+    code. Returns (returncode, captured_text).
+    """
+    import subprocess as sp
+
+    proc = sp.Popen([str(c) for c in cmd], cwd=cwd, env=env,
+                    stdout=sp.PIPE, stderr=sp.STDOUT, text=True, bufsize=1)
+    lines: list[str] = []
+    epoch = 0
+    for raw in proc.stdout:  # type: ignore[union-attr]
+        line = raw.rstrip("\n")
+        lines.append(line)
+        if echo:
+            print(line, flush=True)
+        if on_line is not None:
+            try:
+                on_line(line)
+            except Exception:
+                pass
+        metrics = parse_line(line)
+        if metrics:
+            epoch += 1
+            log({**metrics, "console_line": epoch}, step=epoch)
+    rc = proc.wait()
+    return rc, "\n".join(lines)
