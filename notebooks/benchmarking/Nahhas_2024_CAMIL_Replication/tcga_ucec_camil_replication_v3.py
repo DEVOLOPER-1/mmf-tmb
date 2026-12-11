@@ -923,8 +923,9 @@ def _(settings):
             "slide_limit": 0,
             "n_splits": 5,
             "features_mode": "reuse (default: extract .h5 only for slides missing locally & on Drive)",
-            "do_regression": True,
-            "do_classification": True,
+            # stage=embed stops after Step A: no fitting, no heatmaps, no upload
+            "do_regression": os.environ.get("UTERUS_STAGE", "train") != "embed",
+            "do_classification": os.environ.get("UTERUS_STAGE", "train") != "embed",
             "do_heatmaps": False,
             "do_upload": False,
         }
@@ -948,7 +949,7 @@ def _(settings):
     # Step A embeddings condition from the form: "reuse" (default) | "overwrite" | "skip"
     FEATURES_MODE = str(S.get("features_mode", "reuse")).split(" ")[0]
 
-    for sub in ("shard_tmp", "features", "repos", "heatmaps"):
+    for sub in ("features", "repos", "heatmaps"):
         (WORK / sub).mkdir(parents=True, exist_ok=True)
     out_reg = WORK / "camil_reg"
     out_cls = WORK / "camil_cls"
@@ -1396,28 +1397,40 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
     ready_pids = discover_ready_slides_on_storage(fs, slides_path)
     print(f"Found {len(ready_pids)} pre-tiled patient slide folders in {slides_path}", flush=True)
 
-    # Matching lives in mmf_tmb.cohort (tested). The inline copy reported an empty cohort
-    # inside a marimo export while the same code returned 473 patients as a script.
-    from mmf_tmb.cohort import build as _build_cohort, to_clini_slide as _to_clini_slide
-    matched = _build_cohort(master, wsi_manifest, ready_pids, tmb_cutoff=10.0)
-    # downstream cells index PATIENT_ID, which the module renames to PATIENT; keep both
-    matched = matched.with_columns(pl.col("PATIENT").alias("PATIENT_ID"),
-                                   pl.col("FILENAME").alias("filename"))
+    # Cohort comes from the split file, not from the UCEC label table: Track D is 1,285 development
+    # patients across four TCGA cohorts plus 141 validation and 238 CPTAC external patients.
+    import os as _os
+    from mmf_tmb.cohort import build_trackd as _build_trackd, to_clini_slide as _to_clini_slide
+
+    _split_file = _os.environ["UTERUS_SPLIT_FILE"]
+    _index_file = _os.environ.get("UTERUS_INDEX_FILE", str(WORK.parent.parent / "manifests" / "dataset_index.parquet"))
+    _split = pl.read_csv(_split_file, infer_schema_length=10000, schema_overrides={"fold": pl.Int64})
+    _index = pl.read_parquet(_index_file)
+    _tdev, _tval, _text = _build_trackd(_split, _index)
+
+    # stage=embed feeds every role through Step A so features exist for training and for the
+    # external test; stage=train uses only development rows for fitting.
+    _stage = _os.environ.get("UTERUS_STAGE", "train")
+    _pool = pl.concat([_tdev, _tval, _text]) if _stage == "embed" else _tdev
+    matched = _pool.with_columns(
+        pl.col("PATIENT").alias("PATIENT_ID"),
+        pl.col("FILENAME").alias("filename"),
+    )
     clini, slide = _to_clini_slide(matched)
 
     clini_path = WORK / "clini_table.csv"
     slide_path = WORK / "slide.csv"
     clini.write_csv(clini_path)
     slide.write_csv(slide_path)
+    _tval.select("PATIENT", "TMB", "TMB_binary", "SITE", "FILENAME", "FOLD").write_csv(WORK / "val_table.csv")
+    _text.select("PATIENT", "TMB", "TMB_binary", "SITE", "FILENAME", "FOLD").write_csv(WORK / "external_table.csv")
 
     jobs = {r["FILENAME"]: r for r in matched.iter_rows(named=True)}
 
     _tmb_vals = clini["TMB"].drop_nulls()
     print(
-        f"Matched pre-tiled cohort: patients={clini.height}, slides={slide.height} | "
-        f"TMBH={int((clini['TMB_binary'] == 'TMBH').sum())}, "
-        f"TMBL={int((clini['TMB_binary'] == 'TMBL').sum())} | "
-        f"TMB range: {_tmb_vals.min():.2f} .. {_tmb_vals.max():.2f}",
+        f"[{_stage}] cohort: dev={_tdev.height} val={_tval.height} ext={_text.height} slides | "
+        f"pool={matched.height} | TMBH={int((clini['TMB_binary'] == 'TMBH').sum())}",
         flush=True,
     )
     return clini_path, jobs, slide_path
@@ -1488,7 +1501,23 @@ def _(
 
         _pool_desc = f"8 threads (spawn pool failed: {_pool_err})"
 
-    _io_pool = _cf.ThreadPoolExecutor(max_workers=3, thread_name_prefix="stepA-io")
+    # per-stream Drive reads measured ~1.9 MB/s, so concurrency -- not the GPU -- sets throughput
+    _PREFETCH_DEPTH = int(os.environ.get("UTERUS_PREFETCH_DEPTH", "6"))
+    def _upload_and_prune(_fs, _local, _remote):
+        """Upload a feature file, then drop the local copy unless UTERUS_KEEP_LOCAL=1.
+
+        The HPC home quota is 30 GB and the full Track D feature set is ~20 GB, so keeping every
+        .h5 locally fails the run near slide 1,650. The resume path already re-downloads a missing
+        local file from Drive, so pruning is lossless: it converts the work dir into a cache.
+        """
+        upload_file(_fs, _local, _remote)
+        if os.environ.get("UTERUS_KEEP_LOCAL", "0") != "1":
+            try:
+                Path(_local).unlink()
+            except OSError:
+                pass
+    _io_pool = _cf.ThreadPoolExecutor(max_workers=int(os.environ.get("UTERUS_IO_THREADS", "8")),
+                                     thread_name_prefix="stepA-io")
     _pending_uploads = []
     _prefetch = {}
 
@@ -1512,7 +1541,7 @@ def _(
 
 
     def _ensure_shard_files(bc, pid):
-        d = WORK / "shard_tmp" / pid
+        d = Path(os.environ.get("UTERUS_SHARD_DIR", "/tmp/mmf_shards")) / pid
         tar_p = d / "tiles.tar"
         idx_p = d / "tile_index.parquet"
         if tar_p.is_file() and idx_p.is_file():
@@ -1545,11 +1574,11 @@ def _(
 
     _log(
         f"{len(_job_items)} slides queued (features_mode: {FEATURES_MODE}) | compute: {_pool_desc} | "
-        "prefetch: 2 ahead on 3 IO threads | the bar ticks once per finished slide; per-phase logs below keep moving."
+        "prefetch: {_PREFETCH_DEPTH} ahead on 8 IO threads | the bar ticks once per finished slide; per-phase logs below keep moving."
     )
 
     # warm the prefetch pipeline for the first two slides immediately
-    for _j in (0, 1):
+    for _j in range(_PREFETCH_DEPTH):
         if _j < len(_job_items):
             _bc2, _job2 = _job_items[_j]
             _prefetch[_bc2] = _io_pool.submit(_prefetch_task, _bc2, _job2["PATIENT_ID"])
@@ -1591,7 +1620,7 @@ def _(
                     continue
 
             # 3. tar: prefetched, left over from an interrupted run, or downloaded now
-            tmp_dir = WORK / "shard_tmp" / _pid
+            tmp_dir = Path(os.environ.get("UTERUS_SHARD_DIR", "/tmp/mmf_shards")) / _pid
             tmp_dir.mkdir(parents=True, exist_ok=True)
             local_tar = tmp_dir / "tiles.tar"
             local_idx = tmp_dir / "tile_index.parquet"
@@ -1618,7 +1647,7 @@ def _(
             _dt = time.time() - _t1
 
             # 5. upload in the background (upload_file replaces any existing Drive copy)
-            _pending_uploads.append(_io_pool.submit(upload_file, fs, local_h5, remote_h5))
+            _pending_uploads.append(_io_pool.submit(_upload_and_prune, fs, local_h5, remote_h5))
             done_n += 1
             _log(f"{_pid} ({_barcode}): {n_feats} patches in {_dt:.0f}s -> {remote_h5.name}")
         except Exception as _err:
@@ -1627,7 +1656,7 @@ def _(
         finally:
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-            for _j in (_i + 1, _i + 2):
+            for _j in range(_i + 1, _i + 1 + _PREFETCH_DEPTH):
                 if _j >= len(_job_items):
                     break
                 _bc2, _job2 = _job_items[_j]
