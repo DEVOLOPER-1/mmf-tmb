@@ -1404,8 +1404,27 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
             pl.col(TMB_COL).str.strip_chars().cast(pl.Float64, strict=False)
         )
 
+    # Tile folders are slide-level ("TCGA-13-1403-01Z-00-DX1", "CPTAC-UCEC__C3N-03767__0973...")
+    # while the master table keys patients ("TCGA-13-1403", "C3N-03767"). Normalise before the
+    # membership filter, otherwise the inner set is empty and the cohort silently comes back at 0.
+    def _patient_key(name: str) -> str:
+        # strip any path prefix first: discover_ready_slides_on_storage may return "slides/<folder>"
+        n = str(name).rstrip("/").split("/")[-1]
+        if "__" in n:                       # "CPTAC-UCEC__C3N-03767__0973..."
+            return n.split("__")[1]
+        if n.upper().startswith("TCGA"):    # "TCGA-61-2614" or "TCGA-61-2614-01Z-00-DX1"
+            return "-".join(n.split("-")[:3])
+        return n
+
+    ready_patients = {str(_patient_key(x)) for x in ready_pids}
+    # is_in() against a non-string column silently returns all-False, which reads as an empty cohort
+    master = master.with_columns(pl.col("PATIENT_ID").cast(pl.Utf8))
+    print(f"ready patients (normalised): {len(ready_patients)} "
+          f"| master patients: {master.height}", flush=True)
+
+
     j = (
-        master.filter(pl.col("PATIENT_ID").is_in(list(ready_pids)))
+        master.filter(pl.col("PATIENT_ID").is_in(list(ready_patients)))
         .join(
             wsi_manifest.select(["id", "filename", "md5", "size", "state"]),
             left_on="wsi_file_id",
@@ -1446,11 +1465,18 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
         r["FILENAME"]: r
         for r in j.select("PATIENT_ID", "FILENAME", "filename").iter_rows(named=True)
     }
+    # a single null TMB is enough for polars to return None from min()/max(), which then
+    # explodes inside the f-string; report nulls explicitly instead of guessing
+    _tmb_vals = clini["TMB"].drop_nulls() if "TMB" in clini.columns else None
+    _n_null = clini["TMB"].null_count() if "TMB" in clini.columns else 0
+    _lo = _tmb_vals.min() if _tmb_vals is not None and _tmb_vals.len() else None
+    _hi = _tmb_vals.max() if _tmb_vals is not None and _tmb_vals.len() else None
     print(
         f"Matched pre-tiled cohort: patients={clini.height}, slides={slide.height} | "
         f"TMBH={int((clini['TMB_binary'] == 'TMBH').sum())}, "
         f"TMBL={int((clini['TMB_binary'] == 'TMBL').sum())} | "
-        f"TMB range: {clini['TMB'].min():.2f} .. {clini['TMB'].max():.2f}",
+        f"TMB range: {_lo if _lo is not None else 'n/a'} .. {_hi if _hi is not None else 'n/a'} "
+        f"| TMB nulls: {_n_null}",
         flush=True,
     )
     return clini_path, jobs, slide_path

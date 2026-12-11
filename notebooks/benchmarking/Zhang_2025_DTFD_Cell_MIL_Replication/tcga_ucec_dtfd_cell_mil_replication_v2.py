@@ -1478,8 +1478,23 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
             pl.col(TMB_COL).str.strip_chars().cast(pl.Float64, strict=False)
         )
 
+    # Tile folders are slide-level ("TCGA-13-1403-01Z-00-DX1", "CPTAC-UCEC__C3N-03767__0973...")
+    # while the master table keys patients ("TCGA-13-1403", "C3N-03767"). Normalise before the
+    # membership filter, otherwise the inner set is empty and the cohort silently comes back at 0.
+    def _patient_key(name: str) -> str:
+        # strip any path prefix first: discover_ready_slides_on_storage may return "slides/<folder>"
+        n = str(name).rstrip("/").split("/")[-1]
+        if "__" in n:                       # "CPTAC-UCEC__C3N-03767__0973..."
+            return n.split("__")[1]
+        if n.upper().startswith("TCGA"):    # "TCGA-61-2614" or "TCGA-61-2614-01Z-00-DX1"
+            return "-".join(n.split("-")[:3])
+        return n
+
+    ready_patients = {_patient_key(x) for x in ready_pids}
+    print(f"ready patients (normalised): {len(ready_patients)}", flush=True)
+
     j = (
-        master.filter(pl.col("PATIENT_ID").is_in(list(ready_pids)))
+        master.filter(pl.col("PATIENT_ID").is_in(list(ready_patients)))
         .join(
             wsi_manifest.select(["id", "filename", "md5", "size", "state"]),
             left_on="wsi_file_id",
