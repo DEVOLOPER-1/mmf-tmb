@@ -1864,219 +1864,217 @@ def _(
         mo.md("Step B (nuclear features) skipped in the form. Using cached JSON/CELL.csv."),
     )
     cell_csv = WORK / "cell_features.csv"
-    if MODEL_VARIANT == "image_only":
-        print("Step B skipped: image_only uses CLAM features only, no cell features", flush=True)
-        return (cell_csv,)
 
-    import json as _json
-    import shutil as _shutil
-    import tarfile as _tarfile
-    import concurrent.futures as _cf
+    if MODEL_VARIANT != "image_only":  # image_only uses CLAM features only; skip HoVer-Net
+        import json as _json
+        import shutil as _shutil
+        import tarfile as _tarfile
+        import concurrent.futures as _cf
 
-    OVERWRITE = FEATURES_MODE == "overwrite"
-    MAX_CONSECUTIVE_FAILS = 3
-    GPU_BATCH_SIZE = 128  # RTX Pro 6000 (96GB? 32GB+) handles 128x256x256 easily
-    POST_WORKERS = 4  # 4-core CPU: post-proc pool overlapping GPU inference
+        OVERWRITE = FEATURES_MODE == "overwrite"
+        MAX_CONSECUTIVE_FAILS = 3
+        GPU_BATCH_SIZE = 128  # RTX Pro 6000 (96GB? 32GB+) handles 128x256x256 easily
+        POST_WORKERS = 4  # 4-core CPU: post-proc pool overlapping GPU inference
 
-    hover_out = WORK / "hovernet_out"
-    hover_out.mkdir(parents=True, exist_ok=True)
-    cell_csv = WORK / "cell_features.csv"
-    ensure_dir(fs, remote_hovernet_path)
+        hover_out = WORK / "hovernet_out"
+        hover_out.mkdir(parents=True, exist_ok=True)
+        cell_csv = WORK / "cell_features.csv"
+        ensure_dir(fs, remote_hovernet_path)
 
-    # the fast driver is written by the hovernet_driver_module cell below (embedded
-    # source, so the notebook is self-contained on Molab)
-    driver_path = WORK / "hovernet_fast_driver.py"
-    assert driver_path.is_file(), (
-        "hovernet_fast_driver.py missing. Re-run the 'fast driver module' cell above"
-    )
+        # the fast driver is written by the hovernet_driver_module cell below (embedded
+        # source, so the notebook is self-contained on Molab)
+        driver_path = WORK / "hovernet_fast_driver.py"
+        assert driver_path.is_file(), (
+            "hovernet_fast_driver.py missing. Re-run the 'fast driver module' cell above"
+        )
 
-    def _slide_done_locally(barcode) -> bool:
-        d = hover_out / barcode
-        return (d / "cell_vec.json").is_file() or ((d / "json").is_dir() and any((d / "json").glob("*.json")))
+        def _slide_done_locally(barcode) -> bool:
+            d = hover_out / barcode
+            return (d / "cell_vec.json").is_file() or ((d / "json").is_dir() and any((d / "json").glob("*.json")))
 
-    # ---- 1. resolve the pending set (local + Drive resume checks) ----
-    _pending, _done_n, _failed = [], 0, []
-    for _barcode, _job in jobs.items():
-        _pid = _job["PATIENT_ID"]
-        if not OVERWRITE:
-            if _slide_done_locally(_barcode) or remote_exists(fs, remote_hovernet_path / _barcode / ".done"):
-                _done_n += 1
+        # ---- 1. resolve the pending set (local + Drive resume checks) ----
+        _pending, _done_n, _failed = [], 0, []
+        for _barcode, _job in jobs.items():
+            _pid = _job["PATIENT_ID"]
+            if not OVERWRITE:
+                if _slide_done_locally(_barcode) or remote_exists(fs, remote_hovernet_path / _barcode / ".done"):
+                    _done_n += 1
+                    continue
+            _pdir = tiles_root / _pid
+            if not any(_pdir.glob("*.jpg")):
+                print(f"[Step B] {_barcode}: no normalized tiles (run Step A); skipped", flush=True)
                 continue
-        _pdir = tiles_root / _pid
-        if not any(_pdir.glob("*.jpg")):
-            print(f"[Step B] {_barcode}: no normalized tiles (run Step A); skipped", flush=True)
-            continue
-        _pending.append({"pid": _pid, "barcode": _barcode, "tiles_dir": str(_pdir), "out_dir": str(hover_out / _barcode)})
+            _pending.append({"pid": _pid, "barcode": _barcode, "tiles_dir": str(_pdir), "out_dir": str(hover_out / _barcode)})
 
-    print(
-        f"[Step B] {len(jobs)} slides total | {len(_pending)} to segment | {_done_n} already done (resume)",
-        flush=True,
-    )
-
-    # ---- 2. one driver process for all pending slides (model loaded once) ----
-    _upload_pool = _cf.ThreadPoolExecutor(max_workers=3, thread_name_prefix="stepB-io")
-
-    def _finalize_slide(rec, json_files):
-        """aggregate -> cell_vec.json -> json.tar.gz -> upload (runs in bg thread)"""
-        _pid, _barcode = rec["pid"], rec["barcode"]
-        slide_out_dir = Path(rec["out_dir"])
-        local_vec_json = slide_out_dir / "cell_vec.json"
-        remote_slide_dir = remote_hovernet_path / _barcode
-        _vec = aggregate_hovernet_json_to_cell_features(json_files, n_types=CFG.hovernet_nr_types)
-        local_vec_json.write_text(
-            _json.dumps({"patient_id": _pid, "barcode": _barcode, "features": [float(v) for v in _vec]})
+        print(
+            f"[Step B] {len(jobs)} slides total | {len(_pending)} to segment | {_done_n} already done (resume)",
+            flush=True,
         )
-        _local_tar = slide_out_dir / "json.tar.gz"
-        with _tarfile.open(_local_tar, "w:gz") as _tf:
-            for _jf in json_files:
-                _tf.add(_jf, arcname=_jf.name)
-        ensure_dir(fs, remote_slide_dir)
-        upload_file(fs, _local_tar, remote_slide_dir / "json.tar.gz")
-        upload_file(fs, local_vec_json, remote_slide_dir / "cell_vec.json")
-        upload_bytes(fs, b"ok", remote_slide_dir / ".done")
-        _local_tar.unlink(missing_ok=True)
 
-    if _pending:
-        _manifest = WORK / "hovernet_pending_manifest.json"
-        _manifest.write_text(
-            _json.dumps([{"input_dir": r["tiles_dir"], "output_dir": r["out_dir"]} for r in _pending])
-        )
-        # the DEVICE decision must come from a fresh subprocess: Step 0 may have just
-        # installed cu128 wheels, which the already-running kernel cannot see
-        _cuda_probe = subprocess.run(
-            [sys.executable, "-c", "import torch; print(int(torch.cuda.is_available()))"],
-            capture_output=True, text=True,
-        )
-        _device = "cuda" if _cuda_probe.returncode == 0 and _cuda_probe.stdout.strip() == "1" else "cpu"
-        if _device == "cpu":
-            print(
-                "[Step B] WARNING: subprocess torch has no CUDA. Running on CPU. "
-                "If this runtime has a GPU, check the Step 0 output.",
-                flush=True,
+        # ---- 2. one driver process for all pending slides (model loaded once) ----
+        _upload_pool = _cf.ThreadPoolExecutor(max_workers=3, thread_name_prefix="stepB-io")
+
+        def _finalize_slide(rec, json_files):
+            """aggregate -> cell_vec.json -> json.tar.gz -> upload (runs in bg thread)"""
+            _pid, _barcode = rec["pid"], rec["barcode"]
+            slide_out_dir = Path(rec["out_dir"])
+            local_vec_json = slide_out_dir / "cell_vec.json"
+            remote_slide_dir = remote_hovernet_path / _barcode
+            _vec = aggregate_hovernet_json_to_cell_features(json_files, n_types=CFG.hovernet_nr_types)
+            local_vec_json.write_text(
+                _json.dumps({"patient_id": _pid, "barcode": _barcode, "features": [float(v) for v in _vec]})
             )
-        _cmd = [
-            sys.executable, "-I", str(driver_path),
-            "--repo_dir", str(hovernet_dir),
-            "--model_path", str(ckpt_hovernet),
-            "--manifest", str(_manifest),
-            "--batch_size", str(GPU_BATCH_SIZE),
-            "--post_workers", str(POST_WORKERS),
-            "--device", _device,
-            "--nr_types", str(CFG.hovernet_nr_types),
-        ]
-        print(f"[Step B] launching fast driver: {len(_pending)} slides | batch={GPU_BATCH_SIZE} | post_workers={POST_WORKERS} | device={_device}", flush=True)
+            _local_tar = slide_out_dir / "json.tar.gz"
+            with _tarfile.open(_local_tar, "w:gz") as _tf:
+                for _jf in json_files:
+                    _tf.add(_jf, arcname=_jf.name)
+            ensure_dir(fs, remote_slide_dir)
+            upload_file(fs, _local_tar, remote_slide_dir / "json.tar.gz")
+            upload_file(fs, local_vec_json, remote_slide_dir / "cell_vec.json")
+            upload_bytes(fs, b"ok", remote_slide_dir / ".done")
+            _local_tar.unlink(missing_ok=True)
 
-        _env = os.environ.copy()
-        _env["PYTHONPATH"] = str(hovernet_dir)
-        _p = subprocess.Popen(
-            _cmd, cwd=hovernet_dir, env=_env,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
-        )
-        _finalize_futures = []
-        try:
-            for _line in _p.stdout:
-                _line = _line.strip()
-                if not _line:
-                    continue
-                try:
-                    _evt = _json.loads(_line)
-                except _json.JSONDecodeError:
-                    tqdm.write(f"[driver] {_line}")
-                    continue
-                if _evt.get("event") == "slide_start":
-                    tqdm.write(f"[Step B] start {_evt['slide']}")
-                elif "slide" in _evt and "nuclei" in _evt:
-                    _barcode = _evt["slide"]
-                    _rec = next((r for r in _pending if Path(r["out_dir"]).name == _barcode), None)
-                    if _rec is not None:
-                        _jfs = sorted((Path(_rec["out_dir"]) / "json").glob("*.json"))
-                        if _jfs:
-                            _finalize_futures.append(_upload_pool.submit(_finalize_slide, _rec, _jfs))
-                            _done_n += 1
-                    tqdm.write(f"[Step B] {_barcode}: {_evt['nuclei']} nuclei ({_done_n}/{len(jobs)})")
-        finally:
-            _rc = _p.wait()
-        for _f in _finalize_futures:
+        if _pending:
+            _manifest = WORK / "hovernet_pending_manifest.json"
+            _manifest.write_text(
+                _json.dumps([{"input_dir": r["tiles_dir"], "output_dir": r["out_dir"]} for r in _pending])
+            )
+            # the DEVICE decision must come from a fresh subprocess: Step 0 may have just
+            # installed cu128 wheels, which the already-running kernel cannot see
+            _cuda_probe = subprocess.run(
+                [sys.executable, "-c", "import torch; print(int(torch.cuda.is_available()))"],
+                capture_output=True, text=True,
+            )
+            _device = "cuda" if _cuda_probe.returncode == 0 and _cuda_probe.stdout.strip() == "1" else "cpu"
+            if _device == "cpu":
+                print(
+                    "[Step B] WARNING: subprocess torch has no CUDA. Running on CPU. "
+                    "If this runtime has a GPU, check the Step 0 output.",
+                    flush=True,
+                )
+            _cmd = [
+                sys.executable, "-I", str(driver_path),
+                "--repo_dir", str(hovernet_dir),
+                "--model_path", str(ckpt_hovernet),
+                "--manifest", str(_manifest),
+                "--batch_size", str(GPU_BATCH_SIZE),
+                "--post_workers", str(POST_WORKERS),
+                "--device", _device,
+                "--nr_types", str(CFG.hovernet_nr_types),
+            ]
+            print(f"[Step B] launching fast driver: {len(_pending)} slides | batch={GPU_BATCH_SIZE} | post_workers={POST_WORKERS} | device={_device}", flush=True)
+
+            _env = os.environ.copy()
+            _env["PYTHONPATH"] = str(hovernet_dir)
+            _p = subprocess.Popen(
+                _cmd, cwd=hovernet_dir, env=_env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+            )
+            _finalize_futures = []
             try:
-                _f.result()
-            except Exception as _err:
-                tqdm.write(f"[Step B] finalize/upload failed: {_err}")
-        _upload_pool.shutdown(wait=True)
-        if _rc != 0:
-            raise RuntimeError(f"fast driver exited with rc={_rc} (see [driver] lines above)")
-        # slides the driver finished but that produced no JSON (crashed inside)
-        for _rec in _pending:
-            if not _slide_done_locally(_rec["barcode"]):
-                _failed.append(_rec["barcode"])
+                for _line in _p.stdout:
+                    _line = _line.strip()
+                    if not _line:
+                        continue
+                    try:
+                        _evt = _json.loads(_line)
+                    except _json.JSONDecodeError:
+                        tqdm.write(f"[driver] {_line}")
+                        continue
+                    if _evt.get("event") == "slide_start":
+                        tqdm.write(f"[Step B] start {_evt['slide']}")
+                    elif "slide" in _evt and "nuclei" in _evt:
+                        _barcode = _evt["slide"]
+                        _rec = next((r for r in _pending if Path(r["out_dir"]).name == _barcode), None)
+                        if _rec is not None:
+                            _jfs = sorted((Path(_rec["out_dir"]) / "json").glob("*.json"))
+                            if _jfs:
+                                _finalize_futures.append(_upload_pool.submit(_finalize_slide, _rec, _jfs))
+                                _done_n += 1
+                        tqdm.write(f"[Step B] {_barcode}: {_evt['nuclei']} nuclei ({_done_n}/{len(jobs)})")
+            finally:
+                _rc = _p.wait()
+            for _f in _finalize_futures:
+                try:
+                    _f.result()
+                except Exception as _err:
+                    tqdm.write(f"[Step B] finalize/upload failed: {_err}")
+            _upload_pool.shutdown(wait=True)
+            if _rc != 0:
+                raise RuntimeError(f"fast driver exited with rc={_rc} (see [driver] lines above)")
+            # slides the driver finished but that produced no JSON (crashed inside)
+            for _rec in _pending:
+                if not _slide_done_locally(_rec["barcode"]):
+                    _failed.append(_rec["barcode"])
 
-    # ---- 3. Aggregate all slides -> cell_features.csv (ID + 20 columns) ----
-    rows = []
-    for _barcode, _job in tqdm(jobs.items(), desc="Aggregating cell features", unit="slide"):
-        _pid = _job["PATIENT_ID"]
-        slide_out_dir = hover_out / _barcode
-        slide_json_dir = slide_out_dir / "json"
-        local_vec_json = slide_out_dir / "cell_vec.json"
-        remote_slide_dir = remote_hovernet_path / _barcode
+        # ---- 3. Aggregate all slides -> cell_features.csv (ID + 20 columns) ----
+        rows = []
+        for _barcode, _job in tqdm(jobs.items(), desc="Aggregating cell features", unit="slide"):
+            _pid = _job["PATIENT_ID"]
+            slide_out_dir = hover_out / _barcode
+            slide_json_dir = slide_out_dir / "json"
+            local_vec_json = slide_out_dir / "cell_vec.json"
+            remote_slide_dir = remote_hovernet_path / _barcode
 
-        _vec = None
-        if local_vec_json.is_file():
-            _vec = _json.loads(local_vec_json.read_text())["features"]
-        elif slide_json_dir.is_dir() and any(slide_json_dir.glob("*.json")):
-            _vec = [
-                float(v)
-                for v in aggregate_hovernet_json_to_cell_features(
-                    sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types
-                )
-            ]
-        elif remote_exists(fs, remote_slide_dir / "cell_vec.json"):
-            slide_out_dir.mkdir(parents=True, exist_ok=True)
-            download_from_storage(fs, remote_slide_dir / "cell_vec.json", local_vec_json)
-            _vec = _json.loads(local_vec_json.read_text())["features"]
-        elif remote_exists(fs, remote_slide_dir / "json.tar.gz"):
-            slide_json_dir.mkdir(parents=True, exist_ok=True)
-            _tmp_tar = slide_out_dir / "json.tar.gz"
-            download_from_storage(fs, remote_slide_dir / "json.tar.gz", _tmp_tar)
-            with _tarfile.open(_tmp_tar, "r:gz") as _tf:
-                _tf.extractall(slide_json_dir)
-            _tmp_tar.unlink(missing_ok=True)
-            _vec = [
-                float(v)
-                for v in aggregate_hovernet_json_to_cell_features(
-                    sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types
-                )
-            ]
-        elif remote_exists(fs, remote_slide_dir / ".done") and hasattr(fs, "srv"):
-            # Backward-compatibility fallback for any slides uploaded as loose JSON files
-            slide_json_dir.mkdir(parents=True, exist_ok=True)
-            for _jf in list_drive_children(fs, gdrive_resolve_id(fs, remote_slide_dir, is_dir=True)).keys():
-                if _jf.endswith(".json") and _jf != "cell_vec.json":
-                    download_from_storage(fs, remote_slide_dir / _jf, slide_json_dir / _jf)
-            if any(slide_json_dir.glob("*.json")):
+            _vec = None
+            if local_vec_json.is_file():
+                _vec = _json.loads(local_vec_json.read_text())["features"]
+            elif slide_json_dir.is_dir() and any(slide_json_dir.glob("*.json")):
                 _vec = [
                     float(v)
                     for v in aggregate_hovernet_json_to_cell_features(
                         sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types
                     )
                 ]
+            elif remote_exists(fs, remote_slide_dir / "cell_vec.json"):
+                slide_out_dir.mkdir(parents=True, exist_ok=True)
+                download_from_storage(fs, remote_slide_dir / "cell_vec.json", local_vec_json)
+                _vec = _json.loads(local_vec_json.read_text())["features"]
+            elif remote_exists(fs, remote_slide_dir / "json.tar.gz"):
+                slide_json_dir.mkdir(parents=True, exist_ok=True)
+                _tmp_tar = slide_out_dir / "json.tar.gz"
+                download_from_storage(fs, remote_slide_dir / "json.tar.gz", _tmp_tar)
+                with _tarfile.open(_tmp_tar, "r:gz") as _tf:
+                    _tf.extractall(slide_json_dir)
+                _tmp_tar.unlink(missing_ok=True)
+                _vec = [
+                    float(v)
+                    for v in aggregate_hovernet_json_to_cell_features(
+                        sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types
+                    )
+                ]
+            elif remote_exists(fs, remote_slide_dir / ".done") and hasattr(fs, "srv"):
+                # Backward-compatibility fallback for any slides uploaded as loose JSON files
+                slide_json_dir.mkdir(parents=True, exist_ok=True)
+                for _jf in list_drive_children(fs, gdrive_resolve_id(fs, remote_slide_dir, is_dir=True)).keys():
+                    if _jf.endswith(".json") and _jf != "cell_vec.json":
+                        download_from_storage(fs, remote_slide_dir / _jf, slide_json_dir / _jf)
+                if any(slide_json_dir.glob("*.json")):
+                    _vec = [
+                        float(v)
+                        for v in aggregate_hovernet_json_to_cell_features(
+                            sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types
+                        )
+                    ]
 
-        if _vec is not None:
-            rows.append([_pid] + [float(v) for v in _vec])
+            if _vec is not None:
+                rows.append([_pid] + [float(v) for v in _vec])
 
-    cell_df = pd.DataFrame(
-        rows, columns=["ID"] + [f"f{i+1}" for i in range(CFG.n_cell_features)]
-    )
-    mo.stop(
-        cell_df.empty,
-        mo.md("**No nuclear features aggregated yet**. Re-run after Step B finishes on at least some slides."),
-    )
-    cell_df.to_csv(cell_csv, index=False)
-    upload_file(fs, cell_csv, remote_hovernet_path / "cell_features.csv")
-    print(
-        f"Step B complete: {_done_n}/{len(jobs)} slides segmented | cell_features.csv: {cell_df.shape}",
-        flush=True,
-    )
-    if _failed:
-        print("failed slides (retried on next run):", ", ".join(_failed[:10]), flush=True)
+        cell_df = pd.DataFrame(
+            rows, columns=["ID"] + [f"f{i+1}" for i in range(CFG.n_cell_features)]
+        )
+        mo.stop(
+            cell_df.empty,
+            mo.md("**No nuclear features aggregated yet**. Re-run after Step B finishes on at least some slides."),
+        )
+        cell_df.to_csv(cell_csv, index=False)
+        upload_file(fs, cell_csv, remote_hovernet_path / "cell_features.csv")
+        print(
+            f"Step B complete: {_done_n}/{len(jobs)} slides segmented | cell_features.csv: {cell_df.shape}",
+            flush=True,
+        )
+        if _failed:
+            print("failed slides (retried on next run):", ", ".join(_failed[:10]), flush=True)
     return (cell_csv,)
 
 
