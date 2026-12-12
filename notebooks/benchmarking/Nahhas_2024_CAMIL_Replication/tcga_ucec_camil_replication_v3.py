@@ -927,7 +927,7 @@ def _(settings):
             "do_regression": os.environ.get("UTERUS_STAGE", "train") != "embed",
             "do_classification": os.environ.get("UTERUS_STAGE", "train") != "embed",
             "do_heatmaps": False,
-            "do_upload": False,
+            "do_upload": os.environ.get("UTERUS_STAGE", "train") != "embed",
         }
         print("headless config:", {k: S[k] for k in ("source_data_root", "work_dir")}, flush=True)
     else:
