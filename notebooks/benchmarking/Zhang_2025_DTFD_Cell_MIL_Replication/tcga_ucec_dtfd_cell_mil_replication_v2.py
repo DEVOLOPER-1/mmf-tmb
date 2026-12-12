@@ -31,6 +31,7 @@
 #     "tensorboard",
 #     "scikit-image",
 #     "opencv-python==5.1.0.95",
+#     "einops",
 # ]
 # ///
 #
@@ -560,6 +561,8 @@ def run(cmd, cwd=None, timeout=None, extra_env=None):
     env = os.environ.copy()
     env["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
     if extra_env:
+        if "PYTHONPATH" in extra_env and env.get("PYTHONPATH"):
+            extra_env = {**extra_env, "PYTHONPATH": extra_env["PYTHONPATH"] + os.pathsep + env["PYTHONPATH"]}
         env.update(extra_env)
     if os.environ.get("TRACKIO_PROJECT"):
         # stream instead of capture so every per-epoch line the trainer prints reaches the tracker
@@ -841,6 +844,66 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
         txt = txt.replace(
             "np.save(os.getcwd() + f'/save_model_1/",
             "os.makedirs(os.path.join(os.getcwd(), 'save_model_1'), exist_ok=True)\n                np.save(os.path.join(os.getcwd(), 'save_model_1') + f'/",
+        )
+        # (3d) per-slide CLAM feature cache: tiles are pruned right after extraction, so
+        # load_data must read cached features instead of re-extracting from tiles.
+        txt = txt.replace(
+            "    print('sss')\n    if A == 'train':",
+            "    print('sss')\n"
+            "    import os as _os, pathlib as _pl\n"
+            "    _cc = _os.environ.get('DTFD_CLAM_CACHE', '')\n"
+            "    if _cc and _os.path.isdir(_cc):\n"
+            "        _slides = {}\n"
+            "        with open(file_address) as _f:\n"
+            "            for _ln in _f:\n"
+            "                _parts = _ln.strip().split(',')\n"
+            "                if len(_parts) >= 2:\n"
+            "                    _slides.setdefault(_pl.Path(_parts[0]).parent.stem, int(_parts[1]))\n"
+            "        if _slides and all(_os.path.isfile(f'{_cc}/{_s}.pt') for _s in _slides):\n"
+            "            _sn, _fl, _bl = [], [], []\n"
+            "            for _s, _lab in _slides.items():\n"
+            "                _sn.append(_s); _bl.append(_lab); _fl.append(torch.load(f'{_cc}/{_s}.pt'))\n"
+            "            print(f'[DTFD_CLAM_CACHE] loaded {len(_sn)} slides from cache')\n"
+            "            return [_sn, _fl, _bl]\n"
+            "    if A == 'train':",
+        )
+        # (3e) image_only uses no cell features: skip the cell_features.csv read and the
+        # X_train_minmax gather so HoVer-Net (Step B) is not required for this ablation.
+        txt = txt.replace(
+            "    cnv_feature = pd.read_csv(os.environ.get('DTFD_CELL_CSV', 'cell_features.csv'))\n"
+            "    print(cnv_feature.columns)\n"
+            "    peoples = [i for i in cnv_feature.ID]\n"
+            "    features = [cnv_feature[cnv_feature.columns[i]] for i in range(1, len(cnv_feature.columns))]\n"
+            "    min_max_scaler = MinMaxScaler()\n"
+            "    cnv_features = min_max_scaler.fit_transform(features)",
+            "    if params.model_variant == 'image_only':\n"
+            "        cnv_features = np.zeros((1, 1)); peoples = []\n"
+            "    else:\n"
+            "        cnv_feature = pd.read_csv(os.environ.get('DTFD_CELL_CSV', 'cell_features.csv'))\n"
+            "        print(cnv_feature.columns)\n"
+            "        peoples = [i for i in cnv_feature.ID]\n"
+            "        features = [cnv_feature[cnv_feature.columns[i]] for i in range(1, len(cnv_feature.columns))]\n"
+            "        min_max_scaler = MinMaxScaler()\n"
+            "        cnv_features = min_max_scaler.fit_transform(features)",
+        )
+        txt = txt.replace(
+            "    cnv_feature = pd.read_csv(os.environ.get('DTFD_CELL_CSV', 'cell_features.csv'))\n"
+            "    peoples = [i for i in cnv_feature.ID]\n"
+            "    features = [cnv_feature[cnv_feature.columns[i]] for i in range(1, len(cnv_feature.columns))]\n"
+            "    min_max_scaler = MinMaxScaler()\n"
+            "    cnv_features = min_max_scaler.fit_transform(features)",
+            "    if params.model_variant == 'image_only':\n"
+            "        cnv_features = np.zeros((1, 1)); peoples = []\n"
+            "    else:\n"
+            "        cnv_feature = pd.read_csv(os.environ.get('DTFD_CELL_CSV', 'cell_features.csv'))\n"
+            "        peoples = [i for i in cnv_feature.ID]\n"
+            "        features = [cnv_feature[cnv_feature.columns[i]] for i in range(1, len(cnv_feature.columns))]\n"
+            "        min_max_scaler = MinMaxScaler()\n"
+            "        cnv_features = min_max_scaler.fit_transform(features)",
+        )
+        txt = txt.replace(
+            "                        X_train_minmax = [cnv_features[:, peoples.index(i)] for i in slide_names]",
+            "                        X_train_minmax = [cnv_features[:, peoples.index(i)] for i in slide_names] if params.model_variant != 'image_only' else []",
         )
         m.write_text(txt)
         print(f"patched: {m.relative_to(dtfd_dir)}", flush=True)
@@ -1468,74 +1531,8 @@ def _(MODEL_VARIANT, REPOS, dtfd_dir, hovernet_dir, repos_dir):
 
 @app.cell
 def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
-    # ---- Match master table to patients that already have pre-tiled shards on Drive ----
-    # renamed during the image-only cleanup; the old name carried "multimodal" in it
-    MASTER_TABLE_NAME = "ucec_pancan_master_table_labels.tsv"
-    # the tiling work renamed this manifest: same columns (id, filename, md5, size, state)
-    WSI_MANIFEST_NAME = "01_tier0_ucec_wsi_eligible.txt"
-
-    # The label table lives in cohort_manifests/; older runs kept a copy inside tcga/.
-    # One source of truth, so the fallback reads the manifest folder rather than duplicating it.
-    _master_candidates = [tcga_path / MASTER_TABLE_NAME,
-                          tcga_path.parent / "cohort_manifests" / MASTER_TABLE_NAME]
-    _master_bytes = None
-    for _cand in _master_candidates:
-        try:
-            _master_bytes = read_remote_bytes(fs, _cand)
-            print(f"master table: {_cand}", flush=True)
-            break
-        except FileNotFoundError:
-            continue
-    if _master_bytes is None:
-        raise FileNotFoundError(f"master table not found in {_master_candidates}")
-    master = pl.read_csv(
-        io.BytesIO(_master_bytes),
-        separator="\t",
-        infer_schema_length=10000,
-    )
-    _wsi_candidates = [tcga_path / WSI_MANIFEST_NAME,
-                       tcga_path.parent / "cohort_manifests" / WSI_MANIFEST_NAME]
-    _wsi_bytes = None
-    for _cand in _wsi_candidates:
-        try:
-            _wsi_bytes = read_remote_bytes(fs, _cand)
-            print(f"wsi manifest: {_cand}", flush=True)
-            break
-        except FileNotFoundError:
-            continue
-    if _wsi_bytes is None:
-        raise FileNotFoundError(f"wsi manifest not found in {_wsi_candidates}")
-    wsi_manifest = pl.read_csv(
-        io.BytesIO(_wsi_bytes),
-        separator="\t",
-        infer_schema_length=10000,
-    )
-
-    ready_pids = discover_ready_slides_on_storage(fs, slides_path)
-    print(f"Found {len(ready_pids)} pre-tiled patient slide folders in {slides_path}", flush=True)
-
-    cands = [c for c in master.columns if "tmb" in c.lower()]
-    assert cands, f"no TMB-like column in the master table: {master.columns}"
-    TMB_COL = "TMB" if "TMB" in cands else cands[0]
-    if master.schema[TMB_COL] == pl.String:
-        master = master.with_columns(
-            pl.col(TMB_COL).str.strip_chars().cast(pl.Float64, strict=False)
-        )
-
-    # Tile folders are slide-level ("TCGA-13-1403-01Z-00-DX1", "CPTAC-UCEC__C3N-03767__0973...")
-    # while the master table keys patients ("TCGA-13-1403", "C3N-03767"). Normalise before the
-    # membership filter, otherwise the inner set is empty and the cohort silently comes back at 0.
-    def _patient_key(name: str) -> str:
-        # strip any path prefix first: discover_ready_slides_on_storage may return "slides/<folder>"
-        n = str(name).rstrip("/").split("/")[-1]
-        if "__" in n:                       # "CPTAC-UCEC__C3N-03767__0973..."
-            return n.split("__")[1]
-        if n.upper().startswith("TCGA"):    # "TCGA-61-2614" or "TCGA-61-2614-01Z-00-DX1"
-            return "-".join(n.split("-")[:3])
-        return n
-
-    ready_patients = {_patient_key(x) for x in ready_pids}
-    print(f"ready patients (normalised): {len(ready_patients)}", flush=True)
+    # Track D cohort is built below from the split file + dataset_index (build_trackd);
+    # the legacy UCEC master-table/WSI-manifest reading was removed (not used by Track D).
 
     # Cohort comes from the split file, not from the UCEC label table: Track D is 1,285 development
     # patients across four TCGA cohorts plus 141 validation and 238 CPTAC external patients.
@@ -1594,8 +1591,10 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
 @app.cell
 def _(
     FEATURES_MODE,
+    MODEL_VARIANT,
     WORK,
     WORKER_INIT_ARGS,
+    dtfd_dir,
     fs,
     jobs,
     remote_features_path,
@@ -1628,10 +1627,43 @@ def _(
     tiles_root.mkdir(parents=True, exist_ok=True)
     _free_gb = shutil.disk_usage(tiles_root).free / 1e9
     print(f"[Step A] tiles_root={tiles_root} | node-local free {_free_gb:.0f} GB", flush=True)
-    if _free_gb < 150:
+    # image_only extracts CLAM features per slide and prunes the tiles immediately, so the live
+    # tile set is ~1 slide; the full pool never needs to fit. fusion keeps all tiles for HoVer-Net.
+    _need_gb = 5 if MODEL_VARIANT == "image_only" else 150
+    if _free_gb < _need_gb:
         raise RuntimeError(
-            f"node-local disk has only {_free_gb:.0f} GB free; the DTFD tile pool needs ~100-190 GB (preflight requires 150). "
-            "Set UTERUS_TILES_DIR to a larger node-local volume.")
+            f"tiles volume has only {_free_gb:.0f} GB free; needs {_need_gb} GB for variant {MODEL_VARIANT}. "
+            "Set UTERUS_TILES_DIR to a larger volume.")
+    # image_only: per-slide CLAM feature cache. Tiles are pruned right after extraction; the .pt
+    # per slide is the resume artifact and load_data reads it (DTFD_CLAM_CACHE).
+    clam_cache = WORK / "dtfd_clam_cache"
+    clam_cache.mkdir(parents=True, exist_ok=True)
+    os.environ["DTFD_CLAM_CACHE"] = str(clam_cache)
+    _clam_model = None
+    _clam_tf = None
+    if MODEL_VARIANT == "image_only":
+        import torch as _torch
+        from torchvision import transforms as _T
+        sys.path.insert(0, str(dtfd_dir))
+        from models.resnet_custom import resnet50_baseline as _r50
+        _clam_model = _r50(pretrained=True).to("cuda").eval()
+        _clam_tf = _T.Compose([_T.Resize(256), _T.CenterCrop(224), _T.ToTensor(),
+                               _T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])])
+
+    def _extract_clam(pdir, pid):
+        from PIL import Image as _I
+        files = sorted(pdir.glob("*.jpg"))
+        feats = []
+        _B = 64
+        for _s in range(0, len(files), _B):
+            batch = [_clam_tf(_I.open(f).convert("RGB")) for f in files[_s:_s + _B]]
+            x = _torch.stack(batch).to("cuda")
+            with _torch.no_grad():
+                feats.append(_clam_model(x).cpu())
+        fg = _torch.cat(feats, dim=0)  # numPatch x 1024, matches load_data FeatList
+        _torch.save(fg, clam_cache / f"{pid}.pt")
+        return fg.shape[0]
+
     sys.path.insert(0, str(WORK))
     import _dtfd_tile_worker as _tw
 
@@ -1706,7 +1738,9 @@ def _(
         tmp_dir = None
         try:
             marker = pdir / f".done_{_barcode}"
-            if not OVERWRITE_TILES and marker.is_file():
+            _clam_done = (clam_cache / f"{_pid}.pt").is_file()
+            _skip = _clam_done if MODEL_VARIANT == "image_only" else marker.is_file()
+            if not OVERWRITE_TILES and _skip:
                 done_n += 1
                 continue
 
@@ -1750,23 +1784,28 @@ def _(
                 _log(f"{_pid}: {n_w} normalized tiles")
 
             marker.write_text("ok")
+            if MODEL_VARIANT == "image_only":
+                _n_feat = _extract_clam(pdir, _pid)
+                shutil.rmtree(pdir, ignore_errors=True)
+                _log(f"{_pid}: {_n_feat} CLAM features cached, tiles pruned")
             for _j in range(_i + 1, min(_i + 1 + _PREFETCH_DEPTH, len(_job_items))):
                 _bc2, _job2 = _job_items[_j]
                 if _bc2 not in _prefetch:
                     _prefetch[_bc2] = _io_pool.submit(_prefetch_shard, _bc2, _job2["PATIENT_ID"])
-            # cache to Drive as a single zip (background)
-            local_zip_out = WORK / "shard_tmp" / f"{_pid}_tiles.zip"
+            if MODEL_VARIANT != "image_only":
+                # cache to Drive as a single zip (background)
+                local_zip_out = WORK / "shard_tmp" / f"{_pid}_tiles.zip"
 
-            def _zip_and_upload(pid=_pid, pdir=pdir, out=local_zip_out):
-                if out.is_file():
-                    out.unlink()
-                with __import__("zipfile").ZipFile(out, "w", __import__("zipfile").ZIP_STORED) as zf:
-                    for img_f in sorted(pdir.glob("*.jpg")):
-                        zf.write(img_f, img_f.name)
-                upload_file(fs, out, remote_features_path / f"{pid}_tiles.zip")
-                out.unlink(missing_ok=True)
+                def _zip_and_upload(pid=_pid, pdir=pdir, out=local_zip_out):
+                    if out.is_file():
+                        out.unlink()
+                    with __import__("zipfile").ZipFile(out, "w", __import__("zipfile").ZIP_STORED) as zf:
+                        for img_f in sorted(pdir.glob("*.jpg")):
+                            zf.write(img_f, img_f.name)
+                    upload_file(fs, out, remote_features_path / f"{pid}_tiles.zip")
+                    out.unlink(missing_ok=True)
 
-            _pending_uploads.append(_io_pool.submit(_zip_and_upload))
+                _pending_uploads.append(_io_pool.submit(_zip_and_upload))
             done_n += 1
         except Exception as _err:
             _failed.append(_barcode)
@@ -1798,6 +1837,7 @@ def _(
 def _(
     CFG,
     FEATURES_MODE,
+    MODEL_VARIANT,
     WORK,
     ckpt_hovernet,
     fs,
@@ -1823,6 +1863,10 @@ def _(
         FEATURES_MODE == "skip",
         mo.md("Step B (nuclear features) skipped in the form. Using cached JSON/CELL.csv."),
     )
+    cell_csv = WORK / "cell_features.csv"
+    if MODEL_VARIANT == "image_only":
+        print("Step B skipped: image_only uses CLAM features only, no cell features", flush=True)
+        return (cell_csv,)
 
     import json as _json
     import shutil as _shutil
