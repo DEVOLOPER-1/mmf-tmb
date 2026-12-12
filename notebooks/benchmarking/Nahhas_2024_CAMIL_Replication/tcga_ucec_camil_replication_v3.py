@@ -1572,6 +1572,16 @@ def _(
 
     _job_items = list(jobs.items())
 
+    # Embed-stage telemetry: name the run by job id so retries cannot pile up identical rows.
+    _embed_stage = os.environ.get("UTERUS_STAGE", "train") == "embed"
+    _trk_embed = None
+    if _embed_stage:
+        from mmf_tmb import tracking as _trk_embed
+        _trk_embed.start(f"camil-embed-{os.environ.get('SLURM_JOB_ID', 'local')}", config={
+            "stage": "embed", "encoder": "RetCCL ResNet50 2048-d",
+            "split_file": os.environ.get("UTERUS_SPLIT_FILE", ""),
+            "prefetch_depth": _PREFETCH_DEPTH})
+
     _log(
         f"{len(_job_items)} slides queued (features_mode: {FEATURES_MODE}) | compute: {_pool_desc} | "
         "prefetch: {_PREFETCH_DEPTH} ahead on 8 IO threads | the bar ticks once per finished slide; per-phase logs below keep moving."
@@ -1586,6 +1596,9 @@ def _(
     for _i, (_barcode, _job) in enumerate(
         tqdm(_job_items, desc="Step A: Drive tiles.tar -> RetCCL .h5", unit="slide")
     ):
+        if _trk_embed is not None and done_n and done_n % 25 == 0:
+            _trk_embed.log({"slides_done": done_n, "slides_total": len(_job_items),
+                            "failed": len(_failed)}, step=done_n)
         _pid = _job["PATIENT_ID"]
         local_h5 = feature_dir / f"{_barcode}.h5"
         remote_h5 = remote_features_path / f"{_barcode}.h5"
@@ -1612,8 +1625,12 @@ def _(
                     local_h5.unlink()
                     _log(f"{_barcode}: overwrite mode — removed cached .h5, re-extracting")
             else:
+                # Already on Drive: count it and move on. Pulling it back just to skip it
+                # refills the 30 GB home quota (1,112 done slides x 11 MB = 12 GB) and re-uploads
+                # bytes that are already there.
                 if not local_h5.is_file() and remote_exists(fs, remote_h5):
-                    download_from_storage(fs, remote_h5, local_h5)
+                    done_n += 1
+                    continue
                 if local_h5.is_file():
                     done_n += 1
                     _pending_uploads.append(_io_pool.submit(_ensure_uploaded, fs, local_h5, remote_h5))
