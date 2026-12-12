@@ -2257,5 +2257,97 @@ def _(cls_ens, merged, out_cls, out_reg, reg):
     return
 
 
+@app.cell
+def _(CFG, WORK, fs, feature_dir, remote_features_path):
+    # ---- Step F: Track D final stage — refit on ALL development, early-stop on the 141 validation
+    # patients, then score the 238 held-out CPTAC patients exactly once. Model selection never
+    # touches CPTAC; the shared harness does the scoring so every model reports the same metrics. ----
+    import os as _os
+    mo.stop(_os.environ.get("UTERUS_STAGE", "train") != "train",
+            mo.md("Step F (final external score) runs only in the train stage."))
+    import json as _json
+    import numpy as _np
+    import polars as _pl
+    from sklearn.preprocessing import MinMaxScaler as _MMS
+    from mmf_tmb.cohort import build_trackd as _btd, to_clini_slide as _tcs
+    from mmf_tmb import evaluation as _eval
+    from marugoto.mil.data import get_cohort_df as _gcd
+    from marugoto.mil._mil import train as _mtrain, deploy as _mdeploy
+
+    _split = _pl.read_csv(CFG.split_file, infer_schema_length=10000, schema_overrides={"fold": _pl.Int64})
+    _index = _pl.read_parquet(_os.environ.get("UTERUS_INDEX_FILE",
+                              str(WORK.parent.parent / "manifests" / "dataset_index.parquet")))
+    _dev, _val, _ext = _btd(_split, _index)
+    _val_ids = set(_val["PATIENT"].to_list())
+
+    # bring every role's features local (dev cached by Step A; pull validation + external)
+    _need = _pl.concat([_dev, _val, _ext])
+    _pulled = 0
+    for _bc in _need["FILENAME"].to_list():
+        _lh = feature_dir / f"{_bc}.h5"
+        if not _lh.is_file() and remote_exists(fs, remote_features_path / f"{_bc}.h5"):
+            download_from_storage(fs, remote_features_path / f"{_bc}.h5", _lh)
+            _pulled += 1
+    print(f"[Step F] features local for {_need.height} slides (pulled {_pulled})", flush=True)
+
+    _final = WORK / "final"; _final.mkdir(exist_ok=True)
+    _clini_fit, _slide_fit = _tcs(_pl.concat([_dev, _val]))
+    _clini_ext, _slide_ext = _tcs(_ext)
+    _cf, _sf = _final / "clini_fit.csv", _final / "slide_fit.csv"
+    _ce, _se = _final / "clini_ext.csv", _final / "slide_ext.csv"
+    _clini_fit.write_csv(_cf); _slide_fit.write_csv(_sf)
+    _clini_ext.write_csv(_ce); _slide_ext.write_csv(_se)
+
+    _df_fit = _gcd(_cf, _sf, feature_dir, CFG.target_label)
+    _df_ext = _gcd(_ce, _se, feature_dir, CFG.target_label)
+    # MinMax exactly as the crossval: fit on development only, never on validation/external
+    _dev_tmb = _df_fit[~_df_fit.PATIENT.isin(list(_val_ids))][CFG.target_label].to_numpy().reshape(-1, 1)
+    _scaler = _MMS().fit(_dev_tmb)
+    _df_fit[CFG.target_label] = _scaler.transform(_df_fit[CFG.target_label].to_numpy().reshape(-1, 1))
+    _valid_idxs = _df_fit.PATIENT.isin(list(_val_ids))
+    print(f"[Step F] refit train={int((~_valid_idxs).sum())} valid={int(_valid_idxs.sum())} "
+          f"external={len(_df_ext)}", flush=True)
+
+    _learn = _mtrain(bags=_df_fit.slide_path.values,
+                     targets=_df_fit[CFG.target_label].to_numpy().reshape(-1, 1),
+                     add_features=[], valid_idxs=_valid_idxs,
+                     n_epoch=CFG.n_epoch, path=_final)
+    try:
+        _learn.load("best_valid")  # restore the validation-selected epoch (early stopping)
+    except Exception as _e:
+        print(f"[Step F] best_valid load fell back to final epoch: {_e}", flush=True)
+    _learn.target_label = CFG.target_label
+    _learn.cat_labels, _learn.cont_labels = [], []
+    _learn.export()
+
+    # score CPTAC once with the validation-selected model
+    _df_ext_sc = _df_ext.copy()
+    _df_ext_sc[CFG.target_label] = _scaler.transform(_df_ext[CFG.target_label].to_numpy().reshape(-1, 1))
+    _preds = _mdeploy(test_df=_df_ext_sc, learn=_learn, target_label=CFG.target_label)
+    _preds["pred"] = _scaler.inverse_transform(_preds["pred"].to_numpy().reshape(-1, 1))
+    _preds.to_csv(_final / "cptac_patient_preds.csv", index=False)
+
+    _tmb_map = dict(zip(_ext["PATIENT"].to_list(), _ext["TMB"].to_list()))
+    _ev_df = _pl.DataFrame({"patient_id": _preds["PATIENT"].astype(str).to_list(),
+                            "y_true": [_tmb_map[pt] for pt in _preds["PATIENT"].to_list()],
+                            "y_score": _preds["pred"].astype(float).to_list()})
+    _ev, _missing = _eval.evaluate(_ev_df, _eval.load_splits(CFG.split_file), role="external_test")
+    _payload = {"model": "CAMIL", "role": "external_test",
+                "patients_missing_predictions": _missing, **_ev.as_dict()}
+    (_final / "external_metrics.json").write_text(_json.dumps(_payload, indent=2))
+    print("[Step F] CPTAC external metrics:", _json.dumps(_ev.metrics), flush=True)
+
+    _rem_final = remote_features_path.parent / "final"
+    ensure_dir(fs, _rem_final)
+    upload_file(fs, _final / "external_metrics.json", _rem_final / "external_metrics.json")
+    upload_file(fs, _final / "cptac_patient_preds.csv", _rem_final / "cptac_patient_preds.csv")
+    from mmf_tmb import tracking as _trk
+    _trk.start(f"camil-final-{_os.environ.get('SLURM_JOB_ID', 'local')}",
+               config={"stage": "final", "split_file": str(CFG.split_file)})
+    _trk.log({f"external_{k}": v for k, v in _ev.metrics.items() if isinstance(v, (int, float))})
+    _trk.finish()
+    return
+
+
 if __name__ == "__main__":
     app.run()
