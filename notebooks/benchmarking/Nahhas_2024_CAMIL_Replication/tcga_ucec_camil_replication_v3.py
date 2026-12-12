@@ -2258,7 +2258,7 @@ def _(cls_ens, merged, out_cls, out_reg, reg):
 
 
 @app.cell
-def _(CFG, WORK, fs, feature_dir, remote_features_path):
+def _(CFG, WORK, fs, feature_dir, remote_features_path, reg_dir):
     # ---- Step F: Track D final stage — refit on ALL development, early-stop on the 141 validation
     # patients, then score the 238 held-out CPTAC patients exactly once. Model selection never
     # touches CPTAC; the shared harness does the scoring so every model reports the same metrics. ----
@@ -2269,6 +2269,9 @@ def _(CFG, WORK, fs, feature_dir, remote_features_path):
     import numpy as _np
     import polars as _pl
     from sklearn.preprocessing import MinMaxScaler as _MMS
+    import sys as _sys
+    if str(reg_dir) not in _sys.path:
+        _sys.path.insert(0, str(reg_dir))
     from mmf_tmb.cohort import build_trackd as _btd, to_clini_slide as _tcs
     from mmf_tmb import evaluation as _eval
     from marugoto.mil.data import get_cohort_df as _gcd
