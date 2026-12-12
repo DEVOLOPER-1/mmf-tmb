@@ -204,6 +204,6 @@ Verified from the notebooks, not assumed:
 The two models therefore do **not** consume identical feature tensors, and each needs its own
 embedding pass over the same 2,003 slides. Sharing one feature store would silently change one
 paper's method. What is held identical is the data contract: the same split file, the same
-patient-level folds, the same tile corpus, and the same metric harness. Any comparison table must
+patient-level folds, the same tile corpus, and the same scoring. Any comparison table must
 state the encoder per row, because a difference in AUROC between these two models is partly a
 difference in representation, not only in aggregation architecture.

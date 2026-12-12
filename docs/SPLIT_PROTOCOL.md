@@ -14,7 +14,7 @@ TMB models fail in two different ways, and this protocol addresses both:
    from 0.88 to 0.58 AUROC across 17 studies, and only 24% at low risk of bias.
 2. **Silent cohort shortcut.** With five cohorts that differ in scanner, tissue sampling, annotation
    coverage and TMB estimator, a model can learn "which cohort is this" and use it as a proxy for the
-   label. That inflates internal scores and collapses on a genuinely new site.
+   label. That inflates internal scores and collapses on a new site.
 
 The protocol therefore fixes three things: the unit of splitting, the role of each cohort, and the
 rules for anything fitted from data.
