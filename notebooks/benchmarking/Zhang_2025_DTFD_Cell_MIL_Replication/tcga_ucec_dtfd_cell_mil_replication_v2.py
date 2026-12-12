@@ -954,6 +954,23 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
         s.write_text(stxt)
         print("patched: train_test_splitter.py (Track D folds)", flush=True)
 
+    # Track D final stage: pick the epoch by VALIDATION AUC (never test/CPTAC), and read a separate
+    # val_{k}.csv when present. Backward-compatible: crossval has no val csv, so val==test there and
+    # auc_val==tauc, leaving the paper's per-fold behaviour unchanged.
+    mtxt = m.read_text(errors="ignore")
+    if "## TRACKD VAL SELECT PATCH ##" not in mtxt:
+        mtxt = _re.sub(
+            r"load_data\(params\.cnv, f'\{params\.dataset_path\}test_\{k\}\.csv',"
+            r"(\s*A='test',\s*save_dir=f'\{params\.Feature_extraction_weight\}val_\{k\}\.pkl',)",
+            lambda mm: ("load_data(params.cnv, (f'{params.dataset_path}val_{k}.csv' if "
+                        "os.path.exists(f'{params.dataset_path}val_{k}.csv') else "
+                        "f'{params.dataset_path}test_{k}.csv'),") + mm.group(1),
+            mtxt,
+        )
+        mtxt = mtxt.replace("if tauc > best_auc:", "if auc_val > best_auc:  ## TRACKD VAL SELECT PATCH ##")
+        m.write_text(mtxt)
+        print("patched: main1.py (Track D val selection)", flush=True)
+
 
 @app.function
 def patch_hovernet_repo(hovernet_dir: Path):
@@ -1534,7 +1551,9 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
     # stage=embed feeds every role through Step A so features exist for training and for the
     # external test; stage=train fits on the development pool only.
     _stage = _os.environ.get("UTERUS_STAGE", "train")
-    _pool = pl.concat([_tdev, _tval, _text]) if _stage == "embed" else _tdev
+    # Materialize every role's tiles (the external CPTAC score needs them on disk); jobs drives
+    # Step A/B materialization while label_csv (the fit cohort) stays development-only.
+    _pool = pl.concat([_tdev, _tval, _text])
     j = _pool.select(
         pl.col("PATIENT").alias("PATIENT_ID"),
         pl.col("FILENAME"),
@@ -1547,9 +1566,12 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
     if SLIDE_LIMIT:
         j = j.head(SLIDE_LIMIT)
 
+    _fit_pool = _pool if _stage == "embed" else _tdev
     label_df = (
-        j.select(pl.col("PATIENT_ID").alias("long_id"), "TMB_binary")
-        .unique(subset="long_id", maintain_order=True)
+        _fit_pool.select(
+            pl.col("PATIENT").alias("long_id"),
+            pl.when(pl.col("TMB_binary") == "TMBH").then(pl.lit(1)).otherwise(pl.lit(0)).alias("TMB_binary"),
+        ).unique(subset="long_id", maintain_order=True)
     )
 
     jobs = {
@@ -2409,6 +2431,85 @@ def tile_worker_module(WORK, e2e_dir):
     WORKER_INIT_ARGS = (str(e2e_dir), _tmpl_rgb)
     print(f"tile worker module written -> {WORKER_PATH}", flush=True)
     return (WORKER_INIT_ARGS,)
+
+
+@app.cell
+def _(CFG, WORK, tiles_root, dtfd_dir, cell_csv, MODEL_VARIANT, remote_features_path, fs):
+    # ---- Step F: DTFD Track D final stage — refit on ALL development, select the epoch on the 141
+    # validation patients, then score the 238 held-out CPTAC patients exactly once. CPTAC is never
+    # used for fitting or epoch selection; the shared harness does the scoring. ----
+    import os as _os
+    mo.stop(_os.environ.get("UTERUS_STAGE", "train") != "train",
+            mo.md("Step F (DTFD final external score) runs only in the train stage."))
+    import glob as _glob, json as _json, sys as _sys
+    import pandas as _pd, polars as _pl
+    from mmf_tmb.cohort import build_trackd as _btd
+    from mmf_tmb import evaluation as _eval
+
+    _split = _pl.read_csv(CFG.split_file, infer_schema_length=10000, schema_overrides={"fold": _pl.Int64})
+    _index = _pl.read_parquet(_os.environ.get("UTERUS_INDEX_FILE",
+                              str(WORK.parent.parent / "manifests" / "dataset_index.parquet")))
+    _dev, _val, _ext = _btd(_split, _index)
+    _final = WORK / "final_dtfd"; _data = _final / "data"; _data.mkdir(parents=True, exist_ok=True)
+    _results = _final / "model_results"; _results.mkdir(exist_ok=True)
+
+    def _write_split_csv(pool, name):
+        _bin = {r["PATIENT"]: (1 if r["TMB_binary"] == "TMBH" else 0)
+                for r in pool.unique(subset="PATIENT").iter_rows(named=True)}
+        _order = pool["PATIENT"].unique(maintain_order=True).to_list()
+        _rows = []
+        for _pid in _order:
+            for _img in sorted(_glob.glob(str(tiles_root / _pid / "*.jpg"))):
+                _rows.append((_img, _bin[_pid]))
+        _pd.DataFrame(_rows, columns=["img", "label"]).to_csv(_data / name, index=False, header=False)
+        return _order
+
+    _write_split_csv(_dev, "train_0.csv")
+    _write_split_csv(_val, "val_0.csv")
+    _ext_order = _write_split_csv(_ext, "test_0.csv")
+    print(f"[Step F] DTFD final: train={_dev['PATIENT'].n_unique()} val={_val['PATIENT'].n_unique()} "
+          f"external={len(_ext_order)}", flush=True)
+
+    run([_sys.executable, str(dtfd_dir / "main1.py"),
+         "--distill_type", CFG.distill_type, "--dataset_path", str(_data) + "/",
+         "--EPOCH", str(CFG.n_epoch), "--lr", str(CFG.lr), "--weight_decay", str(CFG.weight_decay),
+         "--epoch_step", CFG.epoch_step, "--lr_decay_ratio", str(CFG.lr_decay_ratio),
+         "--grad_clipping", str(CFG.grad_clipping), "--batch_size", str(CFG.batch_size),
+         "--batch_size_v", str(CFG.batch_size_v), "--mDim", str(CFG.mDim), "--in_chn", str(CFG.feature_dim),
+         "--numLayer_Res", str(CFG.numLayer_Res), "--droprate", str(CFG.droprate),
+         "--droprate_2", str(CFG.droprate_2), "--numGroup", str(CFG.numGroup),
+         "--total_instance", str(CFG.total_instance), "--numGroup_test", "1",
+         "--total_instance_test", "4", "--num_MeanInference", str(CFG.num_MeanInference),
+         "--K", "1", "--model_variant", MODEL_VARIANT,
+         "--log_dir", str(_final), "--model_results", str(_results)],
+        cwd=dtfd_dir, timeout=None,
+        extra_env={"PYTHONPATH": str(dtfd_dir), "DTFD_CELL_CSV": str(cell_csv)})
+
+    # the saved probas are the validation-selected epoch's CPTAC scores, in test_0.csv patient order
+    _px = _results / "zryhFold_0_Test.probas.xlsx"
+    _pdf = _pd.read_excel(_px) if _px.is_file() else _pd.read_csv(_results / "zryhFold_0_Test.probas.csv")
+    assert len(_pdf) == len(_ext_order), f"probas rows {len(_pdf)} != external patients {len(_ext_order)}"
+    _tmb_map = {r["PATIENT"]: r["TMB"] for r in _ext.unique(subset="PATIENT").iter_rows(named=True)}
+    _ev_df = _pl.DataFrame({"patient_id": _ext_order,
+                            "y_true": [_tmb_map[p] for p in _ext_order],
+                            "y_score": _pdf[1].astype(float).to_list()})
+    _ev, _missing = _eval.evaluate(_ev_df, _eval.load_splits(CFG.split_file), role="external_test")
+    _payload = {"model": "DTFD-Cell", "role": "external_test",
+                "patients_missing_predictions": _missing, **_ev.as_dict()}
+    (_final / "external_metrics.json").write_text(_json.dumps(_payload, indent=2))
+    _ev_df.write_csv(_final / "cptac_patient_preds.csv")
+    print("[Step F] DTFD CPTAC external metrics:", _json.dumps(_ev.metrics), flush=True)
+
+    _rem_final = remote_features_path.parent / "final_dtfd"
+    ensure_dir(fs, _rem_final)
+    upload_file(fs, _final / "external_metrics.json", _rem_final / "external_metrics.json")
+    upload_file(fs, _final / "cptac_patient_preds.csv", _rem_final / "cptac_patient_preds.csv")
+    from mmf_tmb import tracking as _trk
+    _trk.start(f"dtfd-final-{_os.environ.get('SLURM_JOB_ID', 'local')}",
+               config={"stage": "final", "split_file": str(CFG.split_file)})
+    _trk.log({f"external_{k}": v for k, v in _ev.metrics.items() if isinstance(v, (int, float))})
+    _trk.finish()
+    return
 
 
 if __name__ == "__main__":
