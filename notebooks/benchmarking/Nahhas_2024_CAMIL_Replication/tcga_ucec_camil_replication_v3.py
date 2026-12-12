@@ -885,7 +885,7 @@ def _():
                         "skip (do not run Step A at all; requires .h5 from a previous run)",
                     ],
                     value="reuse (default: extract .h5 only for slides missing locally & on Drive)",
-                    label="Step A — RetCCL embeddings (.h5): skip / reuse / overwrite",
+                    label="Step A, RetCCL embeddings (.h5): skip / reuse / overwrite",
                 ),
                 "do_regression": mo.ui.checkbox(
                     True, label="Step B: CAMIL regression crossval (continuous TMB)"
@@ -1019,7 +1019,7 @@ def gdrive_auth():
 
     if os.path.isfile(gdrive_creds_path):
         gdrive_auth_panel = mo.md(
-            "✅ **Drive credentials already cached** — run the storage/connect cell below."
+            "✅ **Drive credentials already cached**. Run the storage/connect cell below."
         )
     else:
         if _holder.get("oauth_flow") is None:
@@ -1034,7 +1034,7 @@ def gdrive_auth():
                     f"""
                     ### 🔑 Authorize Google Drive (one-time per environment)
                     1. Open the [authorization link]({_holder["oauth_url"]}) and sign in with your Google account.
-                    2. Google redirects to a page that displays a **verification code** — copy it.
+                    2. Google redirects to a page that displays a **verification code**. Copy it.
                     3. Paste the code below and press **Authorize Drive**.
                     """
                 ),
@@ -1050,7 +1050,7 @@ def gdrive_auth_submit(gdrive_code_form, gdrive_creds_path, pydata_cache):
     # ---- Completes Drive OAuth: exchanges the code, caches credentials for pydata-google-auth ----
     if os.path.isfile(gdrive_creds_path):
         gdrive_auth_result = mo.md(
-            "✅ **Drive credentials cached** — run the storage/connect cell below to continue the pipeline."
+            "✅ **Drive credentials cached**. Run the storage/connect cell below to continue the pipeline."
         )
     else:
         _code = (gdrive_code_form.value or "").strip()
@@ -1059,7 +1059,7 @@ def gdrive_auth_submit(gdrive_code_form, gdrive_creds_path, pydata_cache):
                 _flow = DRIVE_TLS.__dict__.get("oauth_flow")
                 if _flow is None:
                     raise RuntimeError(
-                        "no pending authorization session — re-run the cell above for a fresh link"
+                        "no pending authorization session. Re-run the cell above for a fresh link"
                     )
                 _flow.fetch_token(code=_code)
                 pydata_cache._save_user_account_credentials(_flow.credentials, gdrive_creds_path)
@@ -1076,7 +1076,7 @@ def gdrive_auth_submit(gdrive_code_form, gdrive_creds_path, pydata_cache):
                 )
         else:
             gdrive_auth_result = mo.md(
-                "⏳ Waiting for the authorization code — paste it in the form above."
+                "⏳ Waiting for the authorization code. Paste it in the form above."
             )
     gdrive_auth_result
     return
@@ -1459,7 +1459,7 @@ def _(
     OVERWRITE_FEATURES = FEATURES_MODE == "overwrite"
     mo.stop(
         FEATURES_MODE == "skip",
-        mo.md("Step A (embeddings) skipped in the form — downstream steps use existing .h5 files."),
+        mo.md("Step A (embeddings) skipped in the form. Downstream steps use existing .h5 files."),
     )
 
     ensure_dir(fs, remote_features_path)
@@ -1627,7 +1627,7 @@ def _(
             if OVERWRITE_FEATURES:
                 if local_h5.is_file():
                     local_h5.unlink()
-                    _log(f"{_barcode}: overwrite mode — removed cached .h5, re-extracting")
+                    _log(f"{_barcode}: overwrite mode: removed cached .h5, re-extracting")
             else:
                 # Already on Drive: count it and move on. Pulling it back just to skip it
                 # refills the 30 GB home quota (1,112 done slides x 11 MB = 12 GB) and re-uploads
@@ -1721,7 +1721,7 @@ def _(CFG, DO, clini_path, feature_dir, out_reg, reg_dir, slide_path):
     # ---- Step B1: Site-aware 5-fold splits, saved to `folds.pt` ----
     mo.stop(
         not (DO["regression"] or DO["classification"]),
-        mo.md("Both training arms disabled — skipping fold construction."),
+        mo.md("Both training arms disabled; skipping fold construction."),
     )
     _torch = __import__("torch")
     from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
@@ -1879,10 +1879,10 @@ def _(CFG, DO, WORK, eval_path, out_cls, out_reg):
             mo.stop(
                 True,
                 mo.md(
-                    f"**Waiting for training outputs — nothing to evaluate yet.** No "
+                    f"**Waiting for training outputs; nothing to evaluate yet.** No "
                     f"`fold-*/patient-preds.csv` under `{out_dir}`.\n\n"
                     "These files are written by the fold-training step, which runs after Step A "
-                    "feature extraction finishes (hours). This panel is a placeholder until then — "
+                    "feature extraction finishes (hours). This panel is a placeholder until then. "
                     "re-run this cell once training has completed."
                 ),
             )
@@ -1911,7 +1911,7 @@ def _(CFG, DO, WORK, eval_path, out_cls, out_reg):
                 True,
                 mo.md(
                     f"**Waiting for classification outputs.** No `fold-*/patient-preds.csv` "
-                    f"under `{out_dir}` yet — re-run after the classification arm finishes."
+                    f"under `{out_dir}` yet. Re-run after the classification arm finishes."
                 ),
             )
         allp = pd.concat(frames, ignore_index=True)
@@ -1989,7 +1989,7 @@ def _(DO, WORK, feature_dir, fs, jobs, out_reg, reg_dir, slides_path):
     heat_out = WORK / "heatmaps"
     heat_out.mkdir(exist_ok=True)
     models_pkl = sorted(out_reg.glob("fold-*/export.pkl"))
-    mo.stop(not models_pkl, mo.md("No export.pkl found in camil_reg — run Step B first."))
+    mo.stop(not models_pkl, mo.md("No export.pkl found in camil_reg. Run Step B first."))
 
     learn = load_learner(models_pkl[0], cpu=not torch.cuda.is_available())
     mil_model = learn.model.eval()
@@ -2259,9 +2259,9 @@ def _(cls_ens, merged, out_cls, out_reg, reg):
 
 @app.cell
 def _(CFG, WORK, fs, feature_dir, remote_features_path, reg_dir):
-    # ---- Step F: Track D final stage — refit on ALL development, early-stop on the 141 validation
+    # ---- Step F: Track D final stage. Refit on ALL development, early-stop on the 141 validation
     # patients, then score the 238 held-out CPTAC patients exactly once. Model selection never
-    # touches CPTAC; the shared harness does the scoring so every model reports the same metrics. ----
+    # touches CPTAC; the shared evaluation module does the scoring so every model reports the same metrics. ----
     import os as _os
     mo.stop(_os.environ.get("UTERUS_STAGE", "train") != "train",
             mo.md("Step F (final external score) runs only in the train stage."))

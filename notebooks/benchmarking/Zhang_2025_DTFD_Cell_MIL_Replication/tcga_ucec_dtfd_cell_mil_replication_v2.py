@@ -1057,9 +1057,9 @@ def _():
       through `run_infer.py tile` with the PanNuke fast-type checkpoint (nr_types=6);
       per-patch JSONs are aggregated to the paper's 20-d per-slide cell feature
       (5 type proportions + 15 morphology means; **aggregation script is our documented
-      adaptation** — the paper does not publish theirs).
+      adaptation**; the paper does not publish theirs).
     - **Fusion:** the repo's `Classifier_1fc` with `CompactBilinearPooling(512, 20, 512)`
-      — exactly the paper's MCB fusion arm; the image-only ablation is supported by a
+      This is exactly the paper's MCB fusion arm; the image-only ablation is supported by a
       form switch (it zeroes the cell-CSV column so the MCB input is constant zeros).
     - **Output Destination:** all artifacts go to **`nature_inspired_project/phase_1/Zhang_2025_DTFD_Cell_MIL_Replication`**
       on your Google Drive.
@@ -1067,7 +1067,7 @@ def _():
     ### Benchmarks vs. our CAMIL (Nahhas 2024) replication
     The final step computes the same AUROC/recall/specificity protocol on identical
     fold splits and compares against `camil_reg`/`camil_cls` outputs (median ensemble
-    of 5 folds) with a paired DeLong test — inserting this method into your benchmark.
+    of 5 folds) with a paired DeLong test, inserting this method into your benchmark.
 
     ### Adaptations (documented, none change the paper's experiment settings)
     - The repo's hard-coded `/home/...` paths and TCGA-STAD barcode-prefix slicing are
@@ -1125,7 +1125,7 @@ def _():
                         "skip (do not run feature extraction at all; requires cached features from a previous run)",
                     ],
                     value="reuse (default: extract ResNet50/HoVer-Net features only for slides missing locally & on Drive)",
-                    label="Step A — image features (.h5) + Step B — nuclear features (.json): skip / reuse / overwrite",
+                    label="Step A, image features (.h5) + Step B, nuclear features (.json): skip / reuse / overwrite",
                 ),
                 "model_variant": mo.ui.radio(
                     options=[
@@ -1266,7 +1266,7 @@ def gdrive_auth():
 
     if os.path.isfile(gdrive_creds_path):
         gdrive_auth_panel = mo.md(
-            "✅ **Drive credentials already cached** — run the storage/connect cell below."
+            "✅ **Drive credentials already cached**. Run the storage/connect cell below."
         )
     else:
         if _holder.get("oauth_flow") is None:
@@ -1281,7 +1281,7 @@ def gdrive_auth():
                     f"""
                     ### 🔑 Authorize Google Drive (one-time per environment)
                     1. Open the [authorization link]({_holder["oauth_url"]}) and sign in with your Google account.
-                    2. Google redirects to a page that displays a **verification code** — copy it.
+                    2. Google redirects to a page that displays a **verification code**. Copy it.
                     3. Paste the code below and press **Authorize Drive**.
                     """
                 ),
@@ -1297,7 +1297,7 @@ def gdrive_auth_submit(gdrive_code_form, gdrive_creds_path, pydata_cache):
     # ---- Completes Drive OAuth: exchanges the code, caches credentials ----
     if os.path.isfile(gdrive_creds_path):
         gdrive_auth_result = mo.md(
-            "✅ **Drive credentials cached** — run the storage/connect cell below to continue the pipeline."
+            "✅ **Drive credentials cached**. Run the storage/connect cell below to continue the pipeline."
         )
     else:
         _code = (gdrive_code_form.value or "").strip()
@@ -1306,7 +1306,7 @@ def gdrive_auth_submit(gdrive_code_form, gdrive_creds_path, pydata_cache):
                 _flow = DRIVE_TLS.__dict__.get("oauth_flow")
                 if _flow is None:
                     raise RuntimeError(
-                        "no pending authorization session — re-run the cell above for a fresh link"
+                        "no pending authorization session. Re-run the cell above for a fresh link"
                     )
                 _flow.fetch_token(code=_code)
                 pydata_cache._save_user_account_credentials(_flow.credentials, gdrive_creds_path)
@@ -1323,7 +1323,7 @@ def gdrive_auth_submit(gdrive_code_form, gdrive_creds_path, pydata_cache):
                 )
         else:
             gdrive_auth_result = mo.md(
-                "⏳ Waiting for the authorization code — paste it in the form above."
+                "⏳ Waiting for the authorization code. Paste it in the form above."
             )
     gdrive_auth_result
     return
@@ -1397,7 +1397,7 @@ def _(WORK):
 @app.cell
 def _(MODEL_VARIANT, REPOS, dtfd_dir, hovernet_dir, repos_dir):
     # ---- Step 0: clone the pinned commits, apply transport patches, GPU sanity ----
-    # NOTE: pins may be short SHAs (dtfd, hovernet) or tag names (e2e) — resolve the
+    # NOTE: pins may be short SHAs (dtfd, hovernet) or tag names (e2e). Resolve the
     # pinned ref to a commit SHA and compare SHAs (`rev-parse HEAD` never matches a tag).
     for key, (url, commit) in REPOS.items():
         _d = repos_dir / key
@@ -1431,13 +1431,13 @@ def _(MODEL_VARIANT, REPOS, dtfd_dir, hovernet_dir, repos_dir):
     # marimo/Molab images), install the CUDA 12.8 build in-place. The already-running
     # kernel keeps its CPU torch for the notebook process itself; every GPU-heavy step
     # (Step B inference, Step D training) runs as a SUBPROCESS and picks up the new
-    # wheels on launch — no kernel restart needed.
+    # wheels on launch; no kernel restart needed.
     import torch as _t0
 
     _nvidia = Path("/proc/driver/nvidia/gpus")
     _has_gpu_hw = _nvidia.is_dir() and any(_nvidia.iterdir())
     if _has_gpu_hw and not _t0.cuda.is_available():
-        print("CUDA GPU detected but torch is CPU-only — installing cu128 wheels ...", flush=True)
+        print("CUDA GPU detected but torch is CPU-only. Installing cu128 wheels ...", flush=True)
         run(
             [sys.executable, "-m", "pip", "install", "-q", "--upgrade",
              "torch", "torchvision", "--index-url", "https://download.pytorch.org/whl/cu128"],
@@ -1454,7 +1454,7 @@ def _(MODEL_VARIANT, REPOS, dtfd_dir, hovernet_dir, repos_dir):
     elif _t0.cuda.is_available():
         print("CUDA already available:", _t0.cuda.get_device_name(0), flush=True)
     else:
-        print("No CUDA GPU visible to this runtime — Step B/D will run on CPU (slow).", flush=True)
+        print("No CUDA GPU visible to this runtime. Step B/D will run on CPU (slow).", flush=True)
 
     _torch = __import__("torch")
     print(
@@ -1611,7 +1611,7 @@ def _(
     # A .zip per patient is cached to Drive for resume (cheaper than per-JPEG files).
     mo.stop(
         FEATURES_MODE == "skip",
-        mo.md("Step A (tile materialization) skipped in the form — using cached tile folders/zips."),
+        mo.md("Step A (tile materialization) skipped in the form. Using cached tile folders/zips."),
     )
     OVERWRITE_TILES = FEATURES_MODE == "overwrite"
 
@@ -1798,7 +1798,7 @@ def _(
     # Resume format unchanged from v1: per-slide json.tar.gz + cell_vec.json + .done.
     mo.stop(
         FEATURES_MODE == "skip",
-        mo.md("Step B (nuclear features) skipped in the form — using cached JSON/CELL.csv."),
+        mo.md("Step B (nuclear features) skipped in the form. Using cached JSON/CELL.csv."),
     )
 
     import json as _json
@@ -1820,7 +1820,7 @@ def _(
     # source, so the notebook is self-contained on Molab)
     driver_path = WORK / "hovernet_fast_driver.py"
     assert driver_path.is_file(), (
-        "hovernet_fast_driver.py missing — re-run the 'fast driver module' cell above"
+        "hovernet_fast_driver.py missing. Re-run the 'fast driver module' cell above"
     )
 
     def _slide_done_locally(barcode) -> bool:
@@ -1837,7 +1837,7 @@ def _(
                 continue
         _pdir = tiles_root / _pid
         if not any(_pdir.glob("*.jpg")):
-            print(f"[Step B] {_barcode}: no normalized tiles (run Step A) — skipped", flush=True)
+            print(f"[Step B] {_barcode}: no normalized tiles (run Step A); skipped", flush=True)
             continue
         _pending.append({"pid": _pid, "barcode": _barcode, "tiles_dir": str(_pdir), "out_dir": str(hover_out / _barcode)})
 
@@ -1883,7 +1883,7 @@ def _(
         _device = "cuda" if _cuda_probe.returncode == 0 and _cuda_probe.stdout.strip() == "1" else "cpu"
         if _device == "cpu":
             print(
-                "[Step B] WARNING: subprocess torch has no CUDA — running on CPU. "
+                "[Step B] WARNING: subprocess torch has no CUDA. Running on CPU. "
                 "If this runtime has a GPU, check the Step 0 output.",
                 flush=True,
             )
@@ -2000,7 +2000,7 @@ def _(
     )
     mo.stop(
         cell_df.empty,
-        mo.md("**No nuclear features aggregated yet** — re-run after Step B finishes on at least some slides."),
+        mo.md("**No nuclear features aggregated yet**. Re-run after Step B finishes on at least some slides."),
     )
     cell_df.to_csv(cell_csv, index=False)
     upload_file(fs, cell_csv, remote_hovernet_path / "cell_features.csv")
@@ -2019,7 +2019,7 @@ def _(CFG, DO, WORK, dtfd_dir, jobs, label_csv, tiles_root):
     mo.stop(not DO["splitter"], mo.md("Step C disabled in the form."))
     mo.stop(
         not jobs,
-        mo.md("**No matched cohort** — check the master-table matching cell above."),
+        mo.md("**No matched cohort**. Check the master-table matching cell above."),
     )
 
     # the splitter globs <srcImg>/<long_id>/* -- our materialized per-patient tile
@@ -2080,7 +2080,7 @@ def _(CFG, DO, MODEL_VARIANT, cell_csv, data_dir, dtfd_dir, out_dtfd):
     mo.stop(not DO["train"], mo.md("Step D disabled in the form."))
     mo.stop(
         not (data_dir / f"train_{CFG.K - 1}.csv").is_file(),
-        mo.md("**Waiting for fold CSVs** — run Step C first."),
+        mo.md("**Waiting for fold CSVs**. Run Step C first."),
     )
 
     # resume: skip folds whose results file already exists
@@ -2157,7 +2157,7 @@ def _(
     proba_files = sorted((out_dtfd / "model_results").glob("zryhFold_*_Test.probas.*"))
     mo.stop(
         not proba_files,
-        mo.md("**Waiting for training outputs** — no `zryhFold_*_Test.probas.*` under model_results yet. Re-run after Step D."),
+        mo.md("**Waiting for training outputs**. No `zryhFold_*_Test.probas.*` under model_results yet. Re-run after Step D."),
     )
 
     fold_rows = []
@@ -2435,9 +2435,9 @@ def tile_worker_module(WORK, e2e_dir):
 
 @app.cell
 def _(CFG, WORK, tiles_root, dtfd_dir, cell_csv, MODEL_VARIANT, remote_features_path, fs):
-    # ---- Step F: DTFD Track D final stage — refit on ALL development, select the epoch on the 141
+    # ---- Step F: DTFD Track D final stage. Refit on ALL development, select the epoch on the 141
     # validation patients, then score the 238 held-out CPTAC patients exactly once. CPTAC is never
-    # used for fitting or epoch selection; the shared harness does the scoring. ----
+    # used for fitting or epoch selection; the shared evaluation module does the scoring. ----
     import os as _os
     mo.stop(_os.environ.get("UTERUS_STAGE", "train") != "train",
             mo.md("Step F (DTFD final external score) runs only in the train stage."))

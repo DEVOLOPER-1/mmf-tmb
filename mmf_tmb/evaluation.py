@@ -1,4 +1,4 @@
-"""Unified evaluation harness for every model in this project.
+"""Unified evaluation for every model in this project.
 
 One split file, one metric set, one bootstrap. Models keep their own architecture, loss,
 optimizer and hyperparameters; only the data partition and the scoring are shared, so a

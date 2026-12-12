@@ -1,4 +1,4 @@
-"""Tests for the unified evaluation harness. Run: python tests/test_evaluation.py"""
+"""Tests for the unified evaluation module. Run: python tests/test_evaluation.py"""
 import math
 import sys
 from pathlib import Path
@@ -74,17 +74,17 @@ def test_bootstrap_ci_shape():
     check("ci has classification metrics", "auroc" in ci)
 
 
-def test_split_loading_and_guards(tmp: Path):
+def test_split_loading_and_guards(tmp_path: Path):
     good = pl.DataFrame({"patient_id": ["a", "b", "c", "d"],
                          "role": ["development"] * 3 + ["external_test"],
                          "fold": [0, 1, 0, -1]})
-    p = tmp / "splits.csv"
+    p = tmp_path / "splits.csv"
     good.write_csv(p)
     df = load_splits(p)
     check("load_splits reads roles", set(df["role"].unique()) == {"development", "external_test"})
 
     bad = pl.concat([good, good.head(1)])
-    p2 = tmp / "bad.csv"
+    p2 = tmp_path / "bad.csv"
     bad.write_csv(p2)
     try:
         load_splits(p2)
@@ -104,11 +104,11 @@ def test_split_loading_and_guards(tmp: Path):
     check("external never in fold train", "d" not in train)
 
 
-def test_evaluate_role_filtering(tmp: Path):
+def test_evaluate_role_filtering(tmp_path: Path):
     splits = pl.DataFrame({"patient_id": ["a", "b", "c", "e1", "e2", "e3", "e4"],
                            "role": ["development"] * 3 + ["external_test"] * 4,
                            "fold": [0, 1, 0, -1, -1, -1, -1]})
-    p = tmp / "s2.csv"
+    p = tmp_path / "s2.csv"
     splits.write_csv(p)
     preds = pl.DataFrame({"patient_id": ["a", "b", "c", "e1", "e2", "e3", "e4"],
                           "y_true": [1.0, 2.0, 30.0, 12.0, 3.0, 25.0, 8.0],
