@@ -14,7 +14,7 @@ runs/
 *.html
 !docs/**/*.html
 
-# data: lives on Drive, never here
+# data: lives on Drive or the public archives, never in git
 data/
 uterus_tmb_data/
 *.svs
@@ -25,11 +25,25 @@ uterus_tmb_data/
 *.tar
 *.tar.gz
 *.zip
-!cohort_manifests/*.txt
+# the slide index is small, authoritative and required to rebuild the cohort: track it
+!manifests/dataset_index.parquet
+!manifests/*.txt
 
-# local config with machine paths
+# local config with machine paths / credentials
 configs/hpc.json
 configs/local.json
+
+# HPC orchestration and cluster runbooks: infrastructure, not the replication.
+# Kept on disk for the cluster, deliberately untracked here.
+scripts/*.sbatch
+scripts/*.sh
+scripts/embed_dashboard.py
+docs/HPC_RUNBOOK.md
+docs/processed_README.md
+
+# one-off diagnostics and scratch manifests
+scripts/diag_*
+manifests/30_*
 
 # editors and caches
 .idea/
@@ -38,3 +52,6 @@ configs/local.json
 .pytest_cache/
 .DS_Store
 /.agentbridge/
+
+# local agent orientation: kept on disk, deliberately not pushed
+AGENT.md
