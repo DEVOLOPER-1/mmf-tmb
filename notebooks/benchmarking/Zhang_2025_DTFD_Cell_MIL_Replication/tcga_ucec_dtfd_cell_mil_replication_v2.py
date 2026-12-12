@@ -930,6 +930,30 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
         s.write_text(stxt)
         print(f"patched: {s.relative_to(dtfd_dir)}", flush=True)
 
+    # Track D: replace the paper's random StratifiedKFold with the protocol's patient-level folds
+    # (split file FOLD column). Own marker so it applies even when the transport patch is present.
+    # The per-fold class-undersampling below is left untouched: it is DTFD's training protocol.
+    stxt = s.read_text(errors="ignore")
+    if "## TRACKD FOLDS PATCH ##" not in stxt:
+        stxt = stxt.replace(
+            "    skf = StratifiedKFold(n_splits=K, shuffle=True)",
+            "    ## TRACKD FOLDS PATCH ##\n"
+            "    import os as _os\n"
+            "    _sf = _os.environ.get('UTERUS_SPLIT_FILE')\n"
+            "    if _sf:\n"
+            "        import polars as _pl\n"
+            "        _sp = _pl.read_csv(_sf)\n"
+            "        _fmap = dict(zip(_sp['PATIENT'].to_list(), _sp['FOLD'].to_list()))\n"
+            "        _assign = [_fmap.get(p.split('/')[-1], -1) for p in X]\n"
+            "        _folds = [([i for i, a in enumerate(_assign) if a >= 0 and a != k],\n"
+            "                   [i for i, a in enumerate(_assign) if a == k]) for k in range(K)]\n"
+            "    else:\n"
+            "        _folds = list(StratifiedKFold(n_splits=K, shuffle=True).split(X, y))",
+        )
+        stxt = stxt.replace("enumerate(skf.split(X, y))", "enumerate(_folds)")
+        s.write_text(stxt)
+        print("patched: train_test_splitter.py (Track D folds)", flush=True)
+
 
 @app.function
 def patch_hovernet_repo(hovernet_dir: Path):
