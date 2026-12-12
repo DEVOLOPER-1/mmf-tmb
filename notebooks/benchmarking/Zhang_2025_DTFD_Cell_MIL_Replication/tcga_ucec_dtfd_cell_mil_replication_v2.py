@@ -1134,9 +1134,11 @@ def _(settings):
             "slide_limit": 0,
             "features_mode": "reuse (default: extract .h5 only for slides missing locally & on Drive)",
             "model_variant": "DTFD-MIL",
-            "do_splitter": True,
-            "do_train": True,
-            "do_eval": True,
+            # UTERUS_STAGE=embed is a preprocessing pass only (Step A tiles + Step B hovernet);
+            # the MIL splitter/train/eval run in a separate training submission, not here.
+            "do_splitter": os.environ.get("UTERUS_STAGE", "train") != "embed",
+            "do_train": os.environ.get("UTERUS_STAGE", "train") != "embed",
+            "do_eval": os.environ.get("UTERUS_STAGE", "train") != "embed",
             "do_upload": False,
         }
         print("headless config:", {k: _S[k] for k in ("source_data_root", "work_dir")}, flush=True)
@@ -1517,7 +1519,8 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
         "FOLD",
     )
 
-    if SLIDE_LIMIT is not None:
+    # 0 means "no limit" (launcher convention); `is not None` turned head(0) into an empty pool.
+    if SLIDE_LIMIT:
         j = j.head(SLIDE_LIMIT)
 
     label_df = (
@@ -1525,14 +1528,6 @@ def _(SLIDE_LIMIT, WORK, fs, slides_path, tcga_path):
         .unique(subset="long_id", maintain_order=True)
     )
 
-    def _upload_and_prune(_fs, _local, _remote):
-        """Upload a feature file, then drop the local copy unless UTERUS_KEEP_LOCAL=1."""
-        upload_file(_fs, _local, _remote)
-        if _os.environ.get("UTERUS_KEEP_LOCAL", "0") != "1":
-            try:
-                Path(_local).unlink()
-            except OSError:
-                pass
     jobs = {
         r["FILENAME"]: r
         for r in j.select("PATIENT_ID", "FILENAME", "filename").iter_rows(named=True)
@@ -1577,8 +1572,19 @@ def _(
     import multiprocessing as _mp
     import concurrent.futures as _cf
 
-    tiles_root = WORK / "tiles"
+    import os as _osT
+    # Tile JPEGs run ~50-95 MB/slide (~100-190 GB for the 2,003-slide pool): they must live on
+    # node-local /tmp, not the 30 GB NFS home. The whole DTFD pipeline (Step A -> hovernet ->
+    # training) runs in one job on one node, so /tmp persists across stages. Preflight aborts fast
+    # if the local disk is too small, rather than dying mid-run on Errno 122.
+    tiles_root = type(WORK)(_osT.environ.get("UTERUS_TILES_DIR", "/tmp/dtfd_tiles"))
     tiles_root.mkdir(parents=True, exist_ok=True)
+    _free_gb = shutil.disk_usage(tiles_root).free / 1e9
+    print(f"[Step A] tiles_root={tiles_root} | node-local free {_free_gb:.0f} GB", flush=True)
+    if _free_gb < 150:
+        raise RuntimeError(
+            f"node-local disk has only {_free_gb:.0f} GB free; the DTFD tile pool needs ~100-190 GB (preflight requires 150). "
+            "Set UTERUS_TILES_DIR to a larger node-local volume.")
     sys.path.insert(0, str(WORK))
     import _dtfd_tile_worker as _tw
 
@@ -1616,16 +1622,18 @@ def _(
     def _log(msg):
         tqdm.write(f"[Step A] {msg}")
 
-    def _ensure_shard_files(pid):
-        d = WORK / "shard_tmp" / pid
+    def _ensure_shard_files(bc, pid):
+        # Drive tile folders are named by SLIDE KEY (bc). CPTAC patient-level folders are empty;
+        # the tiles live in "CPTAC-UCEC__<pid>__<slide>". Key the local shard dir by bc too.
+        d = WORK / "shard_tmp" / bc
         tar_p, idx_p = d / "tiles.tar", d / "tile_index.parquet"
         if tar_p.is_file() and idx_p.is_file():
             return True
         d.mkdir(parents=True, exist_ok=True)
         if not idx_p.is_file():
-            download_from_storage(fs, slides_path / pid / "tile_index.parquet", idx_p)
+            download_from_storage(fs, slides_path / bc / "tile_index.parquet", idx_p)
         if not tar_p.is_file():
-            download_from_storage(fs, slides_path / pid / "tiles.tar", tar_p)
+            download_from_storage(fs, slides_path / bc / "tiles.tar", tar_p)
         return tar_p.is_file()
 
     done_n, _failed = 0, []
@@ -1637,7 +1645,7 @@ def _(
         pdir = tiles_root / _pid
         tmp_dir = None
         try:
-            marker = pdir / ".done"
+            marker = pdir / f".done_{_barcode}"
             if not OVERWRITE_TILES and marker.is_file():
                 done_n += 1
                 continue
@@ -1645,18 +1653,18 @@ def _(
             # resume from a Drive-cached zip when available
             if not OVERWRITE_TILES:
                 remote_zip = remote_features_path / f"{_pid}_tiles.zip"
-                if remote_exists(fs, remote_zip) and not any(pdir.glob("*.jpg")):
+                if remote_exists(fs, remote_zip) and not any(pdir.glob(f"{_barcode}_*.jpg")):
                     local_zip = WORK / "shard_tmp" / f"{_pid}_tiles.zip"
                     download_from_storage(fs, remote_zip, local_zip)
                     shutil.unpack_archive(local_zip, pdir)
                     local_zip.unlink(missing_ok=True)
 
-            if not any(pdir.glob("*.jpg")):
+            if not any(pdir.glob(f"{_barcode}_*.jpg")):
                 tmp_dir = WORK / "shard_tmp" / _pid
                 tmp_dir.mkdir(parents=True, exist_ok=True)
                 local_tar, local_idx = tmp_dir / "tiles.tar", tmp_dir / "tile_index.parquet"
                 if not (local_tar.is_file() and local_idx.is_file()):
-                    _ensure_shard_files(_pid)
+                    _ensure_shard_files(_barcode, _pid)
                 kept_df = pl.read_parquet(local_idx).filter(pl.col("kept")).sort(["row", "col"])
                 tasks = [
                     (
