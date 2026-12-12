@@ -1454,7 +1454,9 @@ def _(
     #   "reuse"     -> extract .h5 only for slides missing locally and on Drive (default)
     #   "overwrite" -> delete cached .h5 and re-extract every slide, replacing local & Drive copies
     #   "skip"      -> do not run Step A at all (downstream steps reuse existing .h5)
-    feature_dir = WORK / "features"
+    # The fit reads every development feature from this directory at once (~13 GB). Keep it on
+    # node-local /tmp (UTERUS_FEATURE_DIR), not the 30 GB NFS home, or the download hits Errno 122.
+    feature_dir = Path(os.environ.get("UTERUS_FEATURE_DIR", str(WORK / "features")))
     feature_dir.mkdir(parents=True, exist_ok=True)
     OVERWRITE_FEATURES = FEATURES_MODE == "overwrite"
     mo.stop(

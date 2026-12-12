@@ -2125,6 +2125,7 @@ def _(CFG, DO, MODEL_VARIANT, cell_csv, data_dir, dtfd_dir, out_dtfd):
             "--K", str(CFG.K),
             "--model_variant", MODEL_VARIANT,
             "--log_dir", str(out_dtfd),
+            "--Feature_extraction_weight", "/tmp/dtfd_feat/",
             "--model_results", str(out_dtfd / "model_results"),
         ],
         cwd=dtfd_dir,
@@ -2481,6 +2482,7 @@ def _(CFG, WORK, tiles_root, dtfd_dir, cell_csv, MODEL_VARIANT, remote_features_
          "--total_instance", str(CFG.total_instance), "--numGroup_test", "1",
          "--total_instance_test", "4", "--num_MeanInference", str(CFG.num_MeanInference),
          "--K", "1", "--model_variant", MODEL_VARIANT,
+         "--Feature_extraction_weight", "/tmp/dtfd_feat/",
          "--log_dir", str(_final), "--model_results", str(_results)],
         cwd=dtfd_dir, timeout=None,
         extra_env={"PYTHONPATH": str(dtfd_dir), "DTFD_CELL_CSV": str(cell_csv)})
