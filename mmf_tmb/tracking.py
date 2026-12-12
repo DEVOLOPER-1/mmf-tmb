@@ -179,6 +179,12 @@ def stream(cmd, cwd=None, env=None, on_line=None, echo: bool = True):
     _cur_fold = 0
     _arm = ""
     _skip_re = __import__("re").compile(r"fold-(\d+)")
+    # DTFD main1.py prints ">>>>>>>>>>> Validation/Test Epoch: N" then a bare AUC number (roc.py).
+    _dtfd_epoch_re = __import__("re").compile(r"(Validation|Test) Epoch:\s*(\d+)")
+    _bare_num_re = __import__("re").compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
+    _dtfd_state = None
+    _dtfd_epoch = 0
+    _dtfd_step = 0
     for raw in proc.stdout:  # type: ignore[union-attr]
         line = raw.rstrip("\n")
         lines.append(line)
@@ -216,6 +222,16 @@ def stream(cmd, cwd=None, env=None, on_line=None, echo: bool = True):
             if row:
                 pfx = f"{_arm}_fold{_cur_fold}_" if _arm else f"fold{_cur_fold}_"
                 log({pfx + k: v for k, v in row.items()}, step=int(toks[0]))
+            continue
+        _dm = _dtfd_epoch_re.search(line)
+        if _dm:
+            _dtfd_state = "val" if _dm.group(1) == "Validation" else "test"
+            _dtfd_epoch = int(_dm.group(2))
+            continue
+        if _dtfd_state is not None and _bare_num_re.fullmatch(line.strip()):
+            _dtfd_step += 1
+            log({f"dtfd_{_dtfd_state}_auc": float(line.strip()), "epoch": _dtfd_epoch}, step=_dtfd_step)
+            _dtfd_state = None
             continue
         metrics = parse_line(line)
         if metrics:

@@ -742,6 +742,7 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
         txt = txt.replace(
             "from torch.utils.tensorboard import SummaryWriter",
             "## REPLICATION PATCH APPLIED ##\n"
+            "import torch.multiprocessing as _mp; _mp.set_sharing_strategy('file_system')\n"
             "try:\n    from torch.utils.tensorboard import SummaryWriter\n"
             "except Exception:\n"
             "    class SummaryWriter:\n"
@@ -2147,7 +2148,7 @@ def _(CFG, DO, MODEL_VARIANT, cell_csv, data_dir, dtfd_dir, out_dtfd):
             "--K", str(CFG.K),
             "--model_variant", MODEL_VARIANT,
             "--log_dir", str(out_dtfd),
-            "--Feature_extraction_weight", "/tmp/dtfd_feat/",
+            "--Feature_extraction_weight", "/nfs/slurm/scratch/zewgp008/dtfd_feat/",
             "--model_results", str(out_dtfd / "model_results"),
         ],
         cwd=dtfd_dir,
@@ -2504,7 +2505,7 @@ def _(CFG, WORK, tiles_root, dtfd_dir, cell_csv, MODEL_VARIANT, remote_features_
          "--total_instance", str(CFG.total_instance), "--numGroup_test", "1",
          "--total_instance_test", "4", "--num_MeanInference", str(CFG.num_MeanInference),
          "--K", "1", "--model_variant", MODEL_VARIANT,
-         "--Feature_extraction_weight", "/tmp/dtfd_feat/",
+         "--Feature_extraction_weight", "/nfs/slurm/scratch/zewgp008/dtfd_feat/",
          "--log_dir", str(_final), "--model_results", str(_results)],
         cwd=dtfd_dir, timeout=None,
         extra_env={"PYTHONPATH": str(dtfd_dir), "DTFD_CELL_CSV": str(cell_csv)})
