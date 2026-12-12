@@ -1662,7 +1662,7 @@ def _(
 
         _pool_desc = f"8 threads (spawn pool failed: {_pool_err})"
 
-    _io_pool = _cf.ThreadPoolExecutor(max_workers=3, thread_name_prefix="stepA-io")
+    _io_pool = _cf.ThreadPoolExecutor(max_workers=int(os.environ.get("UTERUS_IO_THREADS", "8")), thread_name_prefix="stepA-io")
     _pending_uploads = []
 
     def _log(msg):
@@ -1686,9 +1686,22 @@ def _(
     _job_items = list(jobs.items())
     _log(f"{len(_job_items)} slides queued | compute: {_pool_desc}")
 
-    for _barcode, _job in tqdm(_job_items, desc="Step A: tiles.tar -> Macenko tile JPEGs", unit="slide"):
+    # Prefetch tiles.tar downloads ahead of normalization so the slow Drive pull overlaps compute.
+    _PREFETCH_DEPTH = int(os.environ.get("UTERUS_PREFETCH_DEPTH", "6"))
+    _prefetch = {}
+    def _prefetch_shard(bc, pid):
+        try:
+            _ensure_shard_files(bc, pid)
+        except Exception:
+            pass
+    for _j in range(min(_PREFETCH_DEPTH, len(_job_items))):
+        _bc2, _job2 = _job_items[_j]
+        _prefetch[_bc2] = _io_pool.submit(_prefetch_shard, _bc2, _job2["PATIENT_ID"])
+
+    for _i, (_barcode, _job) in enumerate(tqdm(_job_items, desc="Step A: tiles.tar -> Macenko tile JPEGs", unit="slide")):
         _pid = _job["PATIENT_ID"]
         pdir = tiles_root / _pid
+        _fut = _prefetch.pop(_barcode, None)
         tmp_dir = None
         try:
             marker = pdir / f".done_{_barcode}"
@@ -1705,6 +1718,11 @@ def _(
                     shutil.unpack_archive(local_zip, pdir)
                     local_zip.unlink(missing_ok=True)
 
+            if _fut is not None:
+                try:
+                    _fut.result()
+                except Exception:
+                    pass
             if not any(pdir.glob(f"{_barcode}_*.jpg")):
                 tmp_dir = WORK / "shard_tmp" / _pid
                 tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -1731,6 +1749,10 @@ def _(
                 _log(f"{_pid}: {n_w} normalized tiles")
 
             marker.write_text("ok")
+            for _j in range(_i + 1, min(_i + 1 + _PREFETCH_DEPTH, len(_job_items))):
+                _bc2, _job2 = _job_items[_j]
+                if _bc2 not in _prefetch:
+                    _prefetch[_bc2] = _io_pool.submit(_prefetch_shard, _bc2, _job2["PATIENT_ID"])
             # cache to Drive as a single zip (background)
             local_zip_out = WORK / "shard_tmp" / f"{_pid}_tiles.zip"
 
