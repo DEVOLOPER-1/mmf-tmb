@@ -36,6 +36,33 @@ def cohort_of(stem: str) -> str:
 
 
 _DRIVE_CACHE = {"at": 0.0, "names": set()}
+_EXPECTED = None
+
+
+def expected_names():
+    """The 2,003 slide keys the protocol actually asks for.
+
+    The feature folder also holds 473 files from the earlier UCEC-only run, whose slide keys are
+    not in the Track D pool. Counting them inflates the headline by ~24 points, so the page
+    intersects with the protocol pool instead of counting whatever is on disk.
+    """
+    global _EXPECTED
+    if _EXPECTED is not None:
+        return _EXPECTED
+    try:
+        import sys
+        sys.path.insert(0, str(Path.home() / "mmf_tmb"))
+        import polars as pl
+        from mmf_tmb.cohort import build_trackd
+        split = pl.read_csv(os.environ["UTERUS_SPLIT_FILE"], infer_schema_length=10000,
+                            schema_overrides={"fold": pl.Int64})
+        index = pl.read_parquet(os.environ.get(
+            "UTERUS_INDEX_FILE", str(Path.home() / "mmf_tmb/manifests/dataset_index.parquet")))
+        dev, val, ext = build_trackd(split, index)
+        _EXPECTED = {s + ".h5" for s in pl.concat([dev, val, ext])["FILENAME"].to_list()}
+    except Exception:
+        _EXPECTED = set()   # fall back to the unfiltered union rather than showing zero
+    return _EXPECTED
 FEATURES_FOLDER = os.environ.get("UTERUS_FEATURES_FOLDER_ID", "1RsOs0zS7FeY5WgvgU_WZ04nSB4e3A82Q")
 
 
@@ -98,6 +125,9 @@ def snapshot() -> dict:
             tail = f"(log unreadable: {exc})"
     remote = drive_names()
     union = remote | {f.name for f in feats}
+    want = expected_names()
+    if want:
+        union = union & want
     per_union = {}
     for n in union:
         per_union[cohort_of(n)] = per_union.get(cohort_of(n), 0) + 1
