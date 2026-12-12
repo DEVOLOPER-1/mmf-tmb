@@ -1633,6 +1633,13 @@ def _(
                 # refills the 30 GB home quota (1,112 done slides x 11 MB = 12 GB) and re-uploads
                 # bytes that are already there.
                 if not local_h5.is_file() and remote_exists(fs, remote_h5):
+                    if _embed_stage:
+                        # embed: already stored, don't pull it back and refill the quota
+                        done_n += 1
+                        continue
+                    # train: the MIL fit reads .h5 from feature_dir, so bring the cached feature
+                    # local (dev pool only). Without this the pruned cache leaves training empty.
+                    download_from_storage(fs, remote_h5, local_h5)
                     done_n += 1
                     continue
                 if local_h5.is_file():
@@ -1746,7 +1753,7 @@ def _(CFG, DO, clini_path, feature_dir, out_reg, reg_dir, slide_path):
     eff_splits = len(folds)   # downstream cells use this name; Track D always has all 5
 
     from mmf_tmb import tracking as _trk
-    _trk.start("camil", fold="all", config={
+    _trk.start(f"camil-{__import__('os').environ.get('SLURM_JOB_ID', 'local')}", fold="all", config={
         "architecture": "CAMIL (attention-MIL + auxiliary classifier)",
         "features": "RETCCL ResNet50 2048-d", "lr": CFG.lr,
         "batch_patients": CFG.batch_size_patients, "n_splits": CFG.n_splits,
