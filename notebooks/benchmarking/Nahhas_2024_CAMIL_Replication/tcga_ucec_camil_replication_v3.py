@@ -1218,9 +1218,27 @@ def _(CFG, CKPT_IN, REPOS, WORK, fs, out_path, repos_dir, tcga_path):
                 )
 
 
+    # ---- FD-limit fix: the cls valid/test DataLoaders use num_workers=os.cpu_count() (the whole
+    # node's CPU count, not the 8 allocated), which exhausts the 1024 soft fd limit with fd-based
+    # tensor sharing ("Too many open files"). Cap the workers and switch to file_system sharing. ----
+    def _patch_fd_sharing(repo_dir):
+        for _mil in repo_dir.rglob("mil/_mil.py"):
+            _t = _mil.read_text()
+            if "num_workers=os.cpu_count()" in _t:
+                _mil.write_text(_t.replace("num_workers=os.cpu_count()", "num_workers=4"))
+                print(f"patched (worker cap): {_mil.relative_to(repo_dir)}", flush=True)
+        for _main in repo_dir.rglob("mil/__main__.py"):
+            _t = _main.read_text()
+            if "## FD_SHARING_PATCH ##" not in _t:
+                _main.write_text(
+                    "import torch.multiprocessing as _m; _m.set_sharing_strategy('file_system')"
+                    "  ## FD_SHARING_PATCH ##\n" + _t)
+                print(f"patched (fd sharing): {_main.relative_to(repo_dir)}", flush=True)
+
     for _key in ("reg", "cls", "e2e", "hmaps"):
         _patch_sklearn_sparse_kwarg(repos_dir / _key)
         _patch_pandas_compat(repos_dir / _key)
+        _patch_fd_sharing(repos_dir / _key)
 
 
     if (
