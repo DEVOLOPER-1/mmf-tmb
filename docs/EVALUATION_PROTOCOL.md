@@ -191,3 +191,19 @@ It fixes the partition and the scoring. It does not remove batch effects between
 no tumour masks while 90% of TCGA-UCEC tiles are tumour-filtered, so part of the external gap is
 tissue mixture, not model quality. That is why `SPLIT_PROTOCOL.md` requires the annotated-subset
 sensitivity analysis to be reported next to the headline external number.
+
+## Feature extractors are not shared between the two replications
+
+Verified from the notebooks, not assumed:
+
+| model | encoder | dim | tile geometry |
+|---|---|---|---|
+| CAMIL (Nahhas 2024) | RetCCL ResNet50 | 2048 | 256 px, `stitch_2x2_to_256um`, Macenko + Canny reject |
+| DTFD-Cell (Zhang 2025) | CLAM `resnet50_baseline` (truncate at layer3 + avgpool) | 1024 | patch 256, CLAM convention |
+
+The two models therefore do **not** consume identical feature tensors, and each needs its own
+embedding pass over the same 2,003 slides. Sharing one feature store would silently change one
+paper's method. What is held identical is the data contract: the same split file, the same
+patient-level folds, the same tile corpus, and the same metric harness. Any comparison table must
+state the encoder per row, because a difference in AUROC between these two models is partly a
+difference in representation, not only in aggregation architecture.

@@ -65,13 +65,14 @@ echo "=== dashboard + cloudflare quick tunnel"
     > "$HOME/mmf_tmb/runs/camil/dashboard_http.log" 2>&1 < /dev/null & )
 ( setsid nohup "$HOME/bin/cloudflared" tunnel --no-autoupdate --protocol http2 \
     --url http://127.0.0.1:8765 > "$HOME/mmf_tmb/runs/camil/dashboard_tunnel.log" 2>&1 < /dev/null & )
-for _ in $(seq 1 20); do
+for _ in $(seq 1 40); do
   TUNNEL_URL=$(grep -oE "https://[a-z0-9-]+\.trycloudflare\.com" "$HOME/mmf_tmb/runs/camil/dashboard_tunnel.log" 2>/dev/null | head -1)
   [ -n "$TUNNEL_URL" ] && break
   sleep 2
 done
 echo "DASHBOARD_URL=${TUNNEL_URL:-none}"
-echo "$TUNNEL_URL" > "$HOME/mmf_tmb/runs/camil/dashboard_url.txt"
+# only record a hostname we actually observed; an empty file sent us hunting last time
+[ -n "$TUNNEL_URL" ] && echo "$TUNNEL_URL" > "$HOME/mmf_tmb/runs/camil/dashboard_url.txt"
 
 echo "=== stage=$UTERUS_STAGE (embed writes features only)"
 $V/bin/python -m marimo export html "$NB" -o "$HOME/mmf_tmb/runs/camil/export.html" \
