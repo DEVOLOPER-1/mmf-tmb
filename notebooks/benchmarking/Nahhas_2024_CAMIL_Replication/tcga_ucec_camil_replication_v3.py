@@ -1541,17 +1541,21 @@ def _(
 
 
     def _ensure_shard_files(bc, pid):
-        d = Path(os.environ.get("UTERUS_SHARD_DIR", "/tmp/mmf_shards")) / pid
+        # Tile folders are named by SLIDE KEY (bc), not patient id. TCGA folders happen to equal
+        # the patient barcode, but CPTAC folders are "CPTAC-UCEC__C3N-03767__0973..." while the
+        # patient-level "C3N-03767" folder is empty. Keying by pid made all 577 CPTAC slides fail
+        # with FileNotFoundError. Key the local shard dir by bc too: a CPTAC patient has ~2.4 slides.
+        d = Path(os.environ.get("UTERUS_SHARD_DIR", "/tmp/mmf_shards")) / bc
         tar_p = d / "tiles.tar"
         idx_p = d / "tile_index.parquet"
         if tar_p.is_file() and idx_p.is_file():
             return True
         d.mkdir(parents=True, exist_ok=True)
         if not idx_p.is_file():
-            download_from_storage(fs, slides_path / pid / "tile_index.parquet", idx_p)
+            download_from_storage(fs, slides_path / bc / "tile_index.parquet", idx_p)
         if not tar_p.is_file():
             download_from_storage(
-                fs, slides_path / pid / "tiles.tar", tar_p, progress=_dl_progress_factory()
+                fs, slides_path / bc / "tiles.tar", tar_p, progress=_dl_progress_factory()
             )
         return tar_p.is_file()
 
@@ -1637,7 +1641,9 @@ def _(
                     continue
 
             # 3. tar: prefetched, left over from an interrupted run, or downloaded now
-            tmp_dir = Path(os.environ.get("UTERUS_SHARD_DIR", "/tmp/mmf_shards")) / _pid
+            # Read from the SAME slide-key dir _ensure_shard_files downloads into. Keying this by
+            # _pid made every CPTAC slide fail: download went to <slide key>/, read looked in <pid>/.
+            tmp_dir = Path(os.environ.get("UTERUS_SHARD_DIR", "/tmp/mmf_shards")) / _barcode
             tmp_dir.mkdir(parents=True, exist_ok=True)
             local_tar = tmp_dir / "tiles.tar"
             local_idx = tmp_dir / "tile_index.parquet"
