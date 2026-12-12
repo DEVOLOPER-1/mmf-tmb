@@ -1831,7 +1831,8 @@ def _(
         timeout=None,
     )
     print("CAMIL regression crossval done:", out_reg, flush=True)
-    return
+    _reg_cv_done = True
+    return _reg_cv_done
 
 
 @app.cell
@@ -1876,11 +1877,12 @@ def _(
         timeout=None,
     )
     print("CAMIL classification crossval done:", out_cls, flush=True)
-    return
+    _cls_cv_done = True
+    return _cls_cv_done
 
 
 @app.cell
-def _(CFG, DO, WORK, eval_path, out_cls, out_reg):
+def _(CFG, DO, WORK, eval_path, out_cls, out_reg, _reg_cv_done, _cls_cv_done):
     # ---- Step E1: Nahhas et al. 2024 Statistics Protocol (Median Ensemble + Pearson + AUROC + DeLong) ----
     mo.stop(
         not (DO["regression"] or DO["classification"]),
