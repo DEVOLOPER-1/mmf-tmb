@@ -35,6 +35,50 @@ def cohort_of(stem: str) -> str:
     return "TCGA"
 
 
+_DRIVE_CACHE = {"at": 0.0, "names": set()}
+FEATURES_FOLDER = os.environ.get("UTERUS_FEATURES_FOLDER_ID", "1RsOs0zS7FeY5WgvgU_WZ04nSB4e3A82Q")
+
+
+def drive_names() -> set:
+    """Names of .h5 already uploaded, cached for 60 s so a 30 s page refresh is cheap.
+
+    The local directory is a cache that gets pruned after upload, so counting it alone
+    understates progress by exactly the amount pruned. Drive is the store of record.
+    """
+    import json
+    import urllib.parse
+    import urllib.request
+
+    now = time.time()
+    if now - _DRIVE_CACHE["at"] < 60:
+        return _DRIVE_CACHE["names"]
+    try:
+        cred_path = Path.home() / ".config/pydata/pydata_google_credentials.json"
+        cred = json.loads(cred_path.read_text())
+        body = urllib.parse.urlencode({
+            "client_id": cred["client_id"], "client_secret": cred["client_secret"],
+            "refresh_token": cred["refresh_token"], "grant_type": "refresh_token"}).encode()
+        tok = json.loads(urllib.request.urlopen(
+            "https://oauth2.googleapis.com/token", data=body, timeout=30).read())["access_token"]
+        names, tkn = set(), None
+        while True:
+            q = f"'{FEATURES_FOLDER}' in parents and trashed=false"
+            url = ("https://www.googleapis.com/drive/v3/files?q=" + urllib.parse.quote(q)
+                   + "&fields=nextPageToken,files(name)&pageSize=1000")
+            if tkn:
+                url += f"&pageToken={tkn}"
+            req = urllib.request.Request(url, headers={"Authorization": "Bearer " + tok})
+            page = json.loads(urllib.request.urlopen(req, timeout=30).read())
+            names |= {f["name"] for f in page["files"] if f["name"].endswith(".h5")}
+            tkn = page.get("nextPageToken")
+            if not tkn:
+                break
+        _DRIVE_CACHE.update(at=now, names=names)
+    except Exception:
+        pass  # keep the last good listing rather than blanking the page
+    return _DRIVE_CACHE["names"]
+
+
 def snapshot() -> dict:
     feats = list((WORK / "features").glob("*.h5"))
     per = {}
@@ -52,9 +96,15 @@ def snapshot() -> dict:
                     break
         except Exception as exc:  # a half-written log must not take the page down
             tail = f"(log unreadable: {exc})"
+    remote = drive_names()
+    union = remote | {f.name for f in feats}
+    per_union = {}
+    for n in union:
+        per_union[cohort_of(n)] = per_union.get(cohort_of(n), 0) + 1
     total = TOTAL or (int(tail.split("/")[1].split()[0]) if "/" in tail else 0)
-    pct = (100.0 * len(feats) / total) if total else 0.0
-    return {"features": len(feats), "total": total, "pct": pct, "per": per,
+    pct = (100.0 * len(union) / total) if total else 0.0
+    return {"features": len(union), "local": len(feats), "remote": len(remote),
+            "total": total, "pct": pct, "per": per_union,
             "tail": tail, "uptime": int(time.time() - START)}
 
 
@@ -82,8 +132,8 @@ def render() -> str:
 <div class="sub">{DEV:,} development + {VAL:,} validation + {EXT:,} CPTAC slides ({EXT_PAT:,} patients) = {TOTAL:,} | refreshes every 30 s</div>
 <div class="num">{s['features']} <span style="font-size:16px;color:#8b93a1">/ {s['total'] or '?'} slides</span></div>
 <div class="bar"><div class="fill"></div></div>
-<div class="sub">{s['pct']:.1f}% complete | server up {s['uptime'] // 60} min</div>
-<table><tr><th>cohort</th><th>slides embedded</th></tr>{rows}</table>
+<div class="sub">{s['pct']:.1f}% complete | Drive {s['remote']} + local cache {s['local']} (deduped) | server up {s['uptime'] // 60} min</div>
+<table><tr><th>cohort</th><th>slides embedded (Drive + local)</th></tr>{rows}</table>
 <div class="mono">embedded so far (files on disk): {s['features']} / {s['total'] or '?'}<br>this job's queue position (includes skips of previous work): {html.escape(s['tail'] or 'starting...')}</div>
 </div></body></html>"""
 
