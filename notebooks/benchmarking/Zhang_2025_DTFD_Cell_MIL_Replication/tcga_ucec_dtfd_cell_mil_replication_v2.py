@@ -1180,7 +1180,7 @@ def _(settings):
             "do_splitter": os.environ.get("UTERUS_STAGE", "train") != "embed",
             "do_train": os.environ.get("UTERUS_STAGE", "train") != "embed",
             "do_eval": os.environ.get("UTERUS_STAGE", "train") != "embed",
-            "do_upload": False,
+            "do_upload": os.environ.get("UTERUS_STAGE", "train") != "embed",
         }
         print("headless config:", {k: _S[k] for k in ("source_data_root", "work_dir")}, flush=True)
     else:

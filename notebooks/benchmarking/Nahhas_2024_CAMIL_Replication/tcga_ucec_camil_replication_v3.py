@@ -926,7 +926,7 @@ def _(settings):
             # stage=embed stops after Step A: no fitting, no heatmaps, no upload
             "do_regression": os.environ.get("UTERUS_STAGE", "train") != "embed",
             "do_classification": os.environ.get("UTERUS_STAGE", "train") != "embed",
-            "do_heatmaps": False,
+            "do_heatmaps": os.environ.get("UTERUS_STAGE", "train") != "embed",
             "do_upload": os.environ.get("UTERUS_STAGE", "train") != "embed",
         }
         print("headless config:", {k: S[k] for k in ("source_data_root", "work_dir")}, flush=True)
