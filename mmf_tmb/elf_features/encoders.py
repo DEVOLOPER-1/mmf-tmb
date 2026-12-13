@@ -122,20 +122,15 @@ class TridentEncoder(TileEncoder):
     """
 
     def load(self):
-        from torchvision import transforms
+        import torch
         from trident.patch_encoder_models import encoder_factory
 
         self._model = encoder_factory(model_name="conch_v15")
-        if hasattr(self._model, "to"):
-            self._model = self._model.to(self.device)
-        if hasattr(self._model, "eval"):
-            self._model = self._model.eval()
-        self._transform = transforms.Compose([
-            transforms.Resize(self.spec.resize_px, interpolation=transforms.InterpolationMode.BICUBIC),
-            transforms.CenterCrop(self.spec.input_px),
-            transforms.ToTensor(),
-            transforms.Normalize(self.spec.norm_mean, self.spec.norm_std),
-        ])
+        self._model = self._model.to(self.device).eval()
+        # CONCH v1.5's own preprocessing (CLIP-style norm), not ImageNet — required for correct features.
+        self._transform = self._model.eval_transforms
+        self._precision = getattr(self._model, "precision", torch.float16)
+        print(f"[conch] TRIDENT conch_v15 on {self.device}, precision={self._precision}", flush=True)
         return self
 
     def encode_batch(self, tiles_uint8: np.ndarray) -> np.ndarray:
@@ -143,8 +138,9 @@ class TridentEncoder(TileEncoder):
 
         x = self._stack(tiles_uint8)
         with torch.inference_mode():
-            if hasattr(self._model, "encode_image"):
-                out = self._model.encode_image(x)
+            if str(self.device).startswith("cuda"):
+                with torch.autocast(device_type="cuda", dtype=self._precision):
+                    out = self._model(x)
             else:
                 out = self._model(x)
         if isinstance(out, (tuple, list)):
