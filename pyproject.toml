@@ -30,6 +30,9 @@ drive = ["google-api-python-client>=2.100.0"]
 dev = ["ruff>=0.4.0", "pytest>=8.0"]
 # proposed approach: MLP head, nature-inspired search, statistics
 proposed = ["torch>=2.1", "scikit-learn>=1.4", "scipy>=1.11", "matplotlib>=3.8"]
+# ELF tile-feature extraction (5 foundation-model encoders). TRIDENT (conch_v15) is installed
+# separately on the cluster: pip install git+https://github.com/mahmoodlab/TRIDENT
+elf = ["timm>=1.0", "transformers>=4.40", "torchvision>=0.17", "h5py>=3.10"]
 
 [tool.ruff]
 line-length = 100

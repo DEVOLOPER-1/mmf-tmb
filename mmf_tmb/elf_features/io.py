@@ -1,0 +1,50 @@
+"""Patch-feature h5 IO and ELF-output conversion. Pure numpy/h5py — unit-testable without torch."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import h5py
+import numpy as np
+
+
+def write_patch_h5(path: str | Path, features: np.ndarray, coords: np.ndarray | None = None) -> Path:
+    """Write per-slide patch features [N, C] (dataset 'features') for ELF slide pooling."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    feats = np.asarray(features, dtype=np.float32)
+    if feats.ndim != 2:
+        raise ValueError(f"features must be [N, C], got {feats.shape}")
+    with h5py.File(path, "w") as f:
+        f.create_dataset("features", data=feats)
+        if coords is not None:
+            f.create_dataset("coords", data=np.asarray(coords, dtype=np.int64))
+    return path
+
+
+def read_elf_features_dim(path: str | Path) -> np.ndarray:
+    """Read ELF slide output 'features_dim' [1, C] -> flat [C] float32 (native slide width)."""
+    with h5py.File(str(path), "r") as f:
+        if "features_dim" not in f:
+            raise KeyError(f"{path}: no 'features_dim' (is this an ELF slide output?)")
+        v = f["features_dim"][:]
+    return np.asarray(v, dtype=np.float32).reshape(-1)
+
+
+def elf_dir_to_npy(elf_dir: str | Path, fm_key: str, out_dir: str | Path, expected_dim: int) -> int:
+    """Convert every ELF slide h5 in elf_dir to out_dir/<fm_key>/<slide_key>.npy.
+
+    The input h5 are named <slide_key>.h5 (we name them that at extraction), so the slide key is
+    preserved. fm_key is OUR key (conch, not conch_v1_5). Fails on a width mismatch.
+    """
+    elf_dir, out_dir = Path(elf_dir), Path(out_dir) / fm_key
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = 0
+    for h5 in sorted(elf_dir.glob("*.h5")):
+        v = read_elf_features_dim(h5)
+        if v.size != expected_dim:
+            raise ValueError(f"{h5}: expected {expected_dim} values, got {v.size}")
+        if not np.isfinite(v).all():
+            raise ValueError(f"{h5}: non-finite features_dim")
+        np.save(out_dir / f"{h5.stem}.npy", v)
+        n += 1
+    return n
