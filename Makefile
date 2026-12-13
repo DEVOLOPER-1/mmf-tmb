@@ -1,21 +1,26 @@
-.PHONY: help sync check fmt edit batch clean
+.PHONY: help sync check fmt edit batch clean test
 
 help:
 	@echo "sync    install dependencies into .venv"
 	@echo "check   static check the notebooks (compile + marimo check)"
 	@echo "fmt     format with ruff"
+	@echo "test    run the unit tests"
 	@echo "edit    open the tiling notebook"
 	@echo "batch   headless run with configs/hpc.json"
 
 sync:
-	uv sync --extra dicom --extra drive --extra dev
+	uv sync --extra dicom --extra drive --extra dev --extra proposed
 
 check:
-	@for f in notebooks/*.py; do \
+	@ruff check mmf_tmb/nic mmf_tmb/proposed scripts/embed_elf.py tests/test_nic_optimizers.py tests/test_proposed_*.py
+	@for f in notebooks/*.py notebooks/benchmarking/Proposed_ELF_NIC/*.py; do \
 		python3 -m py_compile "$$f" || exit 1; \
 		marimo check "$$f" || exit 1; \
 		echo "ok $$f"; \
 	done
+
+test:
+	pytest tests/ -q
 
 fmt:
 	ruff format notebooks/ && ruff check --fix notebooks/

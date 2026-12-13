@@ -55,3 +55,4 @@ manifests/30_*
 
 # local agent orientation: kept on disk, deliberately not pushed
 AGENT.md
+.hermes/
