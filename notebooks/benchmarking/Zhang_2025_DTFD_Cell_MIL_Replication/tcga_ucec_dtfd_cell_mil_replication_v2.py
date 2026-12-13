@@ -1625,6 +1625,8 @@ def _(
     # if the local disk is too small, rather than dying mid-run on Errno 122.
     tiles_root = type(WORK)(_osT.environ.get("UTERUS_TILES_DIR", "/tmp/dtfd_tiles"))
     tiles_root.mkdir(parents=True, exist_ok=True)
+    _SHARD = type(WORK)(_osT.environ.get("UTERUS_SHARD_TMP", "/tmp/dtfd_shard_tmp"))
+    _SHARD.mkdir(parents=True, exist_ok=True)
     _free_gb = shutil.disk_usage(tiles_root).free / 1e9
     print(f"[Step A] tiles_root={tiles_root} | node-local free {_free_gb:.0f} GB", flush=True)
     # image_only extracts CLAM features per slide and prunes the tiles immediately, so the live
@@ -1704,7 +1706,7 @@ def _(
     def _ensure_shard_files(bc, pid):
         # Drive tile folders are named by SLIDE KEY (bc). CPTAC patient-level folders are empty;
         # the tiles live in "CPTAC-UCEC__<pid>__<slide>". Key the local shard dir by bc too.
-        d = WORK / "shard_tmp" / bc
+        d = _SHARD / bc
         tar_p, idx_p = d / "tiles.tar", d / "tile_index.parquet"
         if tar_p.is_file() and idx_p.is_file():
             return True
@@ -1748,7 +1750,7 @@ def _(
             if not OVERWRITE_TILES:
                 remote_zip = remote_features_path / f"{_pid}_tiles.zip"
                 if remote_exists(fs, remote_zip) and not any(pdir.glob(f"{_barcode}_*.jpg")):
-                    local_zip = WORK / "shard_tmp" / f"{_pid}_tiles.zip"
+                    local_zip = _SHARD / f"{_pid}_tiles.zip"
                     download_from_storage(fs, remote_zip, local_zip)
                     shutil.unpack_archive(local_zip, pdir)
                     local_zip.unlink(missing_ok=True)
@@ -1759,7 +1761,7 @@ def _(
                 except Exception:
                     pass
             if not any(pdir.glob(f"{_barcode}_*.jpg")):
-                tmp_dir = WORK / "shard_tmp" / _pid
+                tmp_dir = _SHARD / _pid
                 tmp_dir.mkdir(parents=True, exist_ok=True)
                 local_tar, local_idx = tmp_dir / "tiles.tar", tmp_dir / "tile_index.parquet"
                 if not (local_tar.is_file() and local_idx.is_file()):
@@ -1794,7 +1796,7 @@ def _(
                     _prefetch[_bc2] = _io_pool.submit(_prefetch_shard, _bc2, _job2["PATIENT_ID"])
             if MODEL_VARIANT != "image_only":
                 # cache to Drive as a single zip (background)
-                local_zip_out = WORK / "shard_tmp" / f"{_pid}_tiles.zip"
+                local_zip_out = _SHARD / f"{_pid}_tiles.zip"
 
                 def _zip_and_upload(pid=_pid, pdir=pdir, out=local_zip_out):
                     if out.is_file():
