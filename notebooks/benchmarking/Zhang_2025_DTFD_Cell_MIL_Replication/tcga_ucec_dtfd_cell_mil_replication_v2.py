@@ -1636,7 +1636,7 @@ def _(
             "Set UTERUS_TILES_DIR to a larger volume.")
     # image_only: per-slide CLAM feature cache. Tiles are pruned right after extraction; the .pt
     # per slide is the resume artifact and load_data reads it (DTFD_CLAM_CACHE).
-    clam_cache = WORK / "dtfd_clam_cache"
+    clam_cache = Path(os.environ.get("DTFD_CLAM_CACHE", "/tmp/dtfd_clam_cache"))
     clam_cache.mkdir(parents=True, exist_ok=True)
     os.environ["DTFD_CLAM_CACHE"] = str(clam_cache)
     _clam_model = None
