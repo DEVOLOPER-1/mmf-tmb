@@ -21,6 +21,7 @@ PORT = int(os.environ.get("UTERUS_DASHBOARD_PORT", "8766"))
 TOTAL = int(os.environ.get("UTERUS_TOTAL_SLIDES", "2003"))
 CLAM = WORK / "dtfd_clam_cache"
 HOVER = WORK / "hovernet_out"
+TILES = Path(os.environ.get("UTERUS_TILES_DIR", "/tmp/dtfd_tiles"))
 VARIANT = os.environ.get("UTERUS_MODEL_VARIANT", "fusion")
 START = time.time()
 
@@ -69,8 +70,16 @@ def snapshot() -> dict:
                 break
             except Exception:
                 pass
-    pct = 100.0 * cached / TOTAL if TOTAL else 0.0
-    return {"cached": cached, "hover": hover, "total": TOTAL, "pct": pct, "phase": phase,
+    tiles = sum(1 for d in TILES.iterdir() if d.is_dir()) if TILES.is_dir() else 0
+    if phase.startswith("Step A"):
+        head, head_label = tiles, "slides materialized (tiles for HoVer-Net + CLAM)"
+    elif phase.startswith("Step B"):
+        head, head_label = hover, "slides segmented (HoVer-Net nuclear features)"
+    else:
+        head, head_label = cached, "slides featurized (CLAM)"
+    pct = 100.0 * head / TOTAL if TOTAL else 0.0
+    return {"cached": cached, "hover": hover, "tiles": tiles, "head": head, "head_label": head_label,
+            "total": TOTAL, "pct": pct, "phase": phase,
             "bar": bar, "fold": fold, "epoch": epoch, "tail": tail, "ext": ext,
             "uptime": int(time.time() - START)}
 
@@ -110,10 +119,12 @@ def render() -> str:
 <h1>DTFD-Cell MIL (Zhang 2025) - Track D benchmark</h1>
 <div class="sub">{html.escape(VARIANT)} variant | 1,285 dev + 141 val + 577 CPTAC slides = {TOTAL:,} | refreshes every 30 s</div>
 <div class="phase">{html.escape(s['phase'])}</div>
-<div class="num" style="margin-top:14px">{s['cached']} <span style="font-size:16px;color:#8b93a1">/ {s['total']} slides featurized</span></div>
+<div class="num" style="margin-top:14px">{s['head']} <span style="font-size:16px;color:#8b93a1">/ {s['total']} {s['head_label']}</span></div>
 <div class="bar"><div class="fill"></div></div>
-<div class="sub">{s['pct']:.1f}% | per-slide CLAM cache (tiles pruned after extraction) | server up {s['uptime'] // 60} min</div>
+<div class="sub">{s['pct']:.1f}% | fusion keeps tiles for HoVer-Net; CLAM extracted later | server up {s['uptime'] // 60} min</div>
 <table>
+<tr><th>tiles materialized</th><td>{s['tiles']} / {s['total']} slides</td></tr>
+<tr><th>CLAM features</th><td>{s['cached']} / {s['total']} slides (reused from prior run until re-extracted)</td></tr>
 <tr><th>HoVer-Net cells</th><td>{s['hover']} / {s['total']} slides segmented</td></tr>
 <tr><th>training</th><td>{html.escape(train_line)}</td></tr>
 <tr><th>queue position</th><td>{html.escape(s['bar'] or 'starting...')}</td></tr>
