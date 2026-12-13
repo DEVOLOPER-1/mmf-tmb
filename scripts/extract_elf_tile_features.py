@@ -2,13 +2,21 @@
 
 Writes <out-root>/<elf_flag>/track_d/h5_files/<slide_key>.h5 (dataset 'features' [N, C]) — the
 layout ELF's extract_multiple_model_slide_embedding.py expects. GPL-clean: only HF encoders run
-here; ELF's own slide-pooling script runs separately outside the repo. Encoders need the gated
-weights + HF_TOKEN and are validated on the cluster (timm for uni/gigapath/virchow2/h0, TRIDENT
-for conch_v15). Tiles are 0.5 um/px (20X), matching all five FMs' native training magnification.
+here; ELF's own slide-pooling script runs separately outside the repo.
+
+Two tile sources:
+  --source local  --data-root <parent of wsi_tiles/>   (reads slide_dirs from the index)
+  --source drive  --drive-tiles-folder <id>            (materialize one slide's tiles.tar from
+                                                        Drive to --stage-dir, encode, prune)
+
+Encoders need the gated weights + HF_TOKEN and are validated on the cluster (timm for
+uni/gigapath/virchow2/h0, TRIDENT for conch_v15). Tiles are 0.5 um/px (20X), matching all five
+FMs' native training magnification.
 """
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -21,9 +29,35 @@ from mmf_tmb.elf_features.tiles import iter_slide_tiles, resample_to_mpp
 from mmf_tmb.evaluation import load_splits
 
 
+def _collect_local(data_root: Path, sdir: str, mpp: float):
+    tiles, coords = [], []
+    for x, y, t in iter_slide_tiles(data_root / sdir):
+        tiles.append(resample_to_mpp(t, mpp, 0.5))
+        coords.append((x, y))
+    return tiles, coords
+
+
+def _collect_drive(srv, slides_id: str, key: str, stage_dir: Path, mpp: float):
+    from mmf_tmb.elf_features.drive import download_tiles_tar
+
+    local = stage_dir / key
+    download_tiles_tar(srv, slides_id, key, local)
+    try:
+        tiles, coords = [], []
+        for x, y, t in iter_slide_tiles(local):
+            tiles.append(resample_to_mpp(t, mpp, 0.5))
+            coords.append((x, y))
+        return tiles, coords
+    finally:
+        shutil.rmtree(local, ignore_errors=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--data-root", required=True, type=Path, help="parent of wsi_tiles/")
+    ap.add_argument("--source", choices=["local", "drive"], default="local")
+    ap.add_argument("--data-root", type=Path, help="local: parent of wsi_tiles/")
+    ap.add_argument("--drive-tiles-folder", default=None, help="drive: tile256 folder id")
+    ap.add_argument("--stage-dir", type=Path, default=Path("/tmp/elf_tile_stage"))
     ap.add_argument("--index", default="manifests/dataset_index.parquet", type=Path)
     ap.add_argument("--splits", default="splits/track_d.csv", type=Path)
     ap.add_argument("--fm", required=True, choices=list(FM_SPECS))
@@ -39,22 +73,34 @@ def main() -> None:
     index = pl.read_parquet(args.index).filter(pl.col("patient_id").is_in(list(patients)))
     h5_dir = args.out_root / spec.elf_flag / args.dataset / "h5_files"
     h5_dir.mkdir(parents=True, exist_ok=True)
+
+    srv = slides_id = None
+    if args.source == "drive":
+        from mmf_tmb.elf_features.drive import TILE256_FOLDER, drive_service, slides_folder_id
+
+        srv = drive_service()
+        slides_id = slides_folder_id(srv, args.drive_tiles_folder or TILE256_FOLDER)
+        args.stage_dir.mkdir(parents=True, exist_ok=True)
+    elif args.data_root is None:
+        ap.error("--source local requires --data-root")
+
     enc = make_encoder(args.fm, args.device)
     done = 0
     for row in index.iter_rows(named=True):
         keys = str(row["slide_keys"]).split(";")
         dirs = str(row["slide_dirs"]).split(";")
         mpp = float(row.get("effective_mpp") or 0.5)
-        for key, sdir in zip(keys, dirs, strict=False):
+        for i, key in enumerate(keys):
             if not key:
                 continue
             out = h5_dir / f"{key}.h5"
             if out.exists():
                 continue
-            tiles, coords = [], []
-            for x, y, t in iter_slide_tiles(args.data_root / sdir):
-                tiles.append(resample_to_mpp(t, mpp, 0.5))
-                coords.append((x, y))
+            if args.source == "drive":
+                assert slides_id is not None and srv is not None
+                tiles, coords = _collect_drive(srv, slides_id, key, args.stage_dir, mpp)
+            else:
+                tiles, coords = _collect_local(args.data_root, dirs[i], mpp)
             if not tiles:
                 print(f"WARN no tiles for {key}", flush=True)
                 continue
