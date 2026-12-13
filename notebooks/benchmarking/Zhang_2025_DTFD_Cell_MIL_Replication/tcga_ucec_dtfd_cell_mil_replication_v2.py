@@ -1238,7 +1238,7 @@ def _(settings):
             "camil_work_dir": os.environ.get("UTERUS_CAMIL_WORK", ""),
             "slide_limit": 0,
             "features_mode": "reuse (default: extract .h5 only for slides missing locally & on Drive)",
-            "model_variant": "DTFD-MIL",
+            "model_variant": os.environ.get("UTERUS_MODEL_VARIANT", "DTFD-MIL"),
             # UTERUS_STAGE=embed is a preprocessing pass only (Step A tiles + Step B hovernet);
             # the MIL splitter/train/eval run in a separate training submission, not here.
             "do_splitter": os.environ.get("UTERUS_STAGE", "train") != "embed",
