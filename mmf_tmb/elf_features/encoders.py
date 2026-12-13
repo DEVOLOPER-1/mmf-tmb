@@ -93,6 +93,8 @@ class TimmEncoder(TileEncoder):
         else:
             raise ValueError(f"no timm recipe for {key!r}")
         self._model.to(self.device).eval()
+        if str(self.device).startswith("cuda"):
+            self._model = self._model.half()  # fp16 weights so all five fit one 20 GB MIG slice
         for p in self._model.parameters():
             p.requires_grad_(False)
         return self

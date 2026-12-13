@@ -1,17 +1,23 @@
-"""Extract per-slide patch features for one ELF foundation model from the Track A tile store.
+"""Extract per-slide patch features for ELF foundation model(s) from the Track A tile store.
 
 Writes <out-root>/<elf_flag>/track_d/h5_files/<slide_key>.h5 (dataset 'features' [N, C]) — the
 layout ELF's extract_multiple_model_slide_embedding.py expects. GPL-clean: only HF encoders run
 here; ELF's own slide-pooling script runs separately outside the repo.
 
-Tile sources:
-  --source local  --data-root <parent of wsi_tiles/>   (reads slide_dirs from the index)
-  --source cache  --tiles-cache <dir>                  (dir of <slide_key>/tiles.tar; stage once)
-  --source drive  --drive-tiles-folder <id>            (materialize one slide's tiles.tar, prune)
+--fm all loads ALL five encoders resident on the GPU (they fit the 20 GB MIG slice: ~7 GB fp16
+weights total) and reads each slide's tiles ONCE, encoding through every model — saving 5x tile
+I/O and model reloads vs a per-model loop. NOTE: this shares one GPU's SMs, so it cuts I/O and
+load overhead, NOT the summed forward-pass compute; true throughput parallelism needs multiple
+GPUs (--workers N, one MIG slice each), which the account currently caps at 1 GPU/job.
 
-Multi-GPU: --workers N spawns N spawn-context processes, sharding slides round-robin; worker r
-encodes on cuda:r (one MIG slice each). Request --gres=gpu:N in Slurm. Tiles are 0.5 um/px (20X),
-matching all five FMs' native training magnification. Encoders need gated weights + HF_TOKEN.
+Tile sources:
+  --source local  --data-root <parent of wsi_tiles/>
+  --source cache  --tiles-cache <dir>   (dir of <slide_key>/tiles.tar; stage once with stage_elf_tiles.py)
+  --source drive  --drive-tiles-folder <id>  (materialize one slide's tiles.tar, encode, prune)
+
+Resumable: a slide is skipped once its h5 exists (per model); --limit N processes the first N
+pending slides, so successive chunked jobs resume where the last stopped. Tiles are 0.5 um/px
+(20X), matching all five FMs' native training magnification. Encoders need gated weights+HF_TOKEN.
 """
 from __future__ import annotations
 
@@ -28,6 +34,10 @@ from mmf_tmb.elf_features.io import write_patch_h5
 from mmf_tmb.elf_features.specs import FM_SPECS
 from mmf_tmb.elf_features.tiles import iter_slide_tiles, resample_to_mpp
 from mmf_tmb.evaluation import load_splits
+
+
+def _h5_path(out_root: str, dataset: str, fm: str, key: str) -> Path:
+    return Path(out_root) / FM_SPECS[fm].elf_flag / dataset / "h5_files" / f"{key}.h5"
 
 
 def _collect_local(data_root: Path, sdir: str, mpp: float):
@@ -62,24 +72,22 @@ def _collect_drive(srv, slides_id: str, key: str, stage_dir: Path, mpp: float):
 
 
 def _run_shard(rank: int, tasks: list, cfg: dict, slides_id: str | None) -> None:
-    """Worker: load the encoder on this rank's device and encode the shard's slides."""
+    """Worker: load the needed encoder(s) on this rank's device; read each slide once, encode all."""
     import torch
 
     device = cfg["device"]
     if device == "cuda":
         device = f"cuda:{rank % torch.cuda.device_count()}" if torch.cuda.is_available() else "cpu"
-    spec = FM_SPECS[cfg["fm"]]
-    enc = make_encoder(cfg["fm"], device)
+    needed = sorted({fm for _, _, _, pending in tasks for fm in pending})
+    encoders = {fm: make_encoder(fm, device) for fm in needed}
+    print(f"[w{rank}] loaded {needed} on {device}", flush=True)
     srv = None
     if cfg["source"] == "drive":
         from mmf_tmb.elf_features.drive import drive_service
 
         srv = drive_service()
     done = 0
-    for key, sdir, mpp, out in tasks:
-        out = Path(out)
-        if out.exists():
-            continue
+    for key, sdir, mpp, pending in tasks:
         if cfg["source"] == "drive":
             assert srv is not None and slides_id is not None
             tiles, coords = _collect_drive(srv, slides_id, key, Path(cfg["stage_dir"]), mpp)
@@ -90,14 +98,19 @@ def _run_shard(rank: int, tasks: list, cfg: dict, slides_id: str | None) -> None
         if not tiles:
             print(f"[w{rank}] WARN no tiles for {key}", flush=True)
             continue
-        t0 = time.perf_counter()
-        feats = encode_slide(enc, tiles, cfg["batch_size"])
-        enc_s = time.perf_counter() - t0
-        if feats.shape[1] != spec.patch_dim:
-            raise ValueError(f"{key}: {cfg['fm']} gave width {feats.shape[1]}, expected {spec.patch_dim}")
-        write_patch_h5(out, feats, np.asarray(coords, dtype=np.int64))
+        coords_np = np.asarray(coords, dtype=np.int64)
+        for fm in pending:
+            out = _h5_path(cfg["out_root"], cfg["dataset"], fm, key)
+            if out.exists():
+                continue
+            t0 = time.perf_counter()
+            feats = encode_slide(encoders[fm], tiles, cfg["batch_size"])
+            enc_s = time.perf_counter() - t0
+            if feats.shape[1] != FM_SPECS[fm].patch_dim:
+                raise ValueError(f"{key}: {fm} width {feats.shape[1]} != {FM_SPECS[fm].patch_dim}")
+            write_patch_h5(out, feats, coords_np)
+            print(f"[w{rank}][{done}] {fm} {key} -> {feats.shape} tiles={len(tiles)} encode={enc_s:.1f}s", flush=True)
         done += 1
-        print(f"[w{rank}][{done}] {key} -> {feats.shape} tiles={len(tiles)} encode={enc_s:.1f}s", flush=True)
     print(f"[w{rank}] finished {done} slides on {device}", flush=True)
 
 
@@ -110,20 +123,20 @@ def main() -> None:
     ap.add_argument("--tiles-cache", type=Path, help="cache: dir of <slide_key>/tiles.tar")
     ap.add_argument("--index", default="manifests/dataset_index.parquet", type=Path)
     ap.add_argument("--splits", default="splits/track_d.csv", type=Path)
-    ap.add_argument("--fm", required=True, choices=list(FM_SPECS))
+    ap.add_argument("--fm", required=True, choices=[*FM_SPECS, "all"], help="one model, or 'all' (resident)")
     ap.add_argument("--out-root", required=True, type=Path)
     ap.add_argument("--dataset", default="track_d")
-    ap.add_argument("--batch-size", type=int, default=64)
+    ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--workers", type=int, default=1, help="parallel GPU workers (shard slides)")
-    ap.add_argument("--limit", type=int, default=0, help="stop after N slides total (0 = all)")
+    ap.add_argument("--limit", type=int, default=0, help="process first N pending slides (0 = all)")
     args = ap.parse_args()
 
-    spec = FM_SPECS[args.fm]
+    fm_list = list(FM_SPECS) if args.fm == "all" else [args.fm]
     patients = set(load_splits(args.splits)["patient_id"].to_list())
     index = pl.read_parquet(args.index).filter(pl.col("patient_id").is_in(list(patients)))
-    h5_dir = args.out_root / spec.elf_flag / args.dataset / "h5_files"
-    h5_dir.mkdir(parents=True, exist_ok=True)
+    for fm in fm_list:
+        (args.out_root / FM_SPECS[fm].elf_flag / args.dataset / "h5_files").mkdir(parents=True, exist_ok=True)
 
     slides_id = None
     if args.source == "drive":
@@ -145,10 +158,11 @@ def main() -> None:
         for i, key in enumerate(keys):
             if not key:
                 continue
-            out = h5_dir / f"{key}.h5"
-            if out.exists():
+            pending = [fm for fm in fm_list
+                       if not _h5_path(str(args.out_root), args.dataset, fm, key).exists()]
+            if not pending:
                 continue
-            tasks.append((key, dirs[i] if i < len(dirs) else "", mpp, str(out)))
+            tasks.append((key, dirs[i] if i < len(dirs) else "", mpp, pending))
             if args.limit and len(tasks) >= args.limit:
                 break
         if args.limit and len(tasks) >= args.limit:
@@ -156,7 +170,8 @@ def main() -> None:
 
     cfg = {"fm": args.fm, "device": args.device, "batch_size": args.batch_size,
            "source": args.source, "data_root": str(args.data_root or ""),
-           "tiles_cache": str(args.tiles_cache or ""), "stage_dir": str(args.stage_dir)}
+           "tiles_cache": str(args.tiles_cache or ""), "stage_dir": str(args.stage_dir),
+           "out_root": str(args.out_root), "dataset": args.dataset}
     print(f"{args.fm}: {len(tasks)} pending slides, workers={args.workers}, batch={args.batch_size}", flush=True)
 
     if args.workers > 1:
@@ -175,7 +190,7 @@ def main() -> None:
             raise SystemExit(f"{args.fm}: worker exit codes {bad}")
     else:
         _run_shard(0, tasks, cfg, slides_id)
-    print(f"extracted {len(tasks)} slides for {args.fm} -> {h5_dir}", flush=True)
+    print(f"extracted {len(tasks)} slides for {args.fm} -> {args.out_root}", flush=True)
 
 
 if __name__ == "__main__":
