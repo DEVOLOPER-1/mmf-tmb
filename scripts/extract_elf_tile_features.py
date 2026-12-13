@@ -37,6 +37,14 @@ def _collect_local(data_root: Path, sdir: str, mpp: float):
     return tiles, coords
 
 
+def _collect_cache(tiles_cache: Path, key: str, mpp: float):
+    tiles, coords = [], []
+    for x, y, t in iter_slide_tiles(Path(tiles_cache) / key):
+        tiles.append(resample_to_mpp(t, mpp, 0.5))
+        coords.append((x, y))
+    return tiles, coords
+
+
 def _collect_drive(srv, slides_id: str, key: str, stage_dir: Path, mpp: float):
     from mmf_tmb.elf_features.drive import download_tiles_tar
 
@@ -54,10 +62,11 @@ def _collect_drive(srv, slides_id: str, key: str, stage_dir: Path, mpp: float):
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--source", choices=["local", "drive"], default="local")
+    ap.add_argument("--source", choices=["local", "drive", "cache"], default="local")
     ap.add_argument("--data-root", type=Path, help="local: parent of wsi_tiles/")
     ap.add_argument("--drive-tiles-folder", default=None, help="drive: tile256 folder id")
     ap.add_argument("--stage-dir", type=Path, default=Path("/tmp/elf_tile_stage"))
+    ap.add_argument("--tiles-cache", type=Path, help="cache: dir of <slide_key>/tiles.tar")
     ap.add_argument("--index", default="manifests/dataset_index.parquet", type=Path)
     ap.add_argument("--splits", default="splits/track_d.csv", type=Path)
     ap.add_argument("--fm", required=True, choices=list(FM_SPECS))
@@ -81,6 +90,9 @@ def main() -> None:
         srv = drive_service()
         slides_id = slides_folder_id(srv, args.drive_tiles_folder or TILE256_FOLDER)
         args.stage_dir.mkdir(parents=True, exist_ok=True)
+    elif args.source == "cache":
+        if args.tiles_cache is None:
+            ap.error("--source cache requires --tiles-cache")
     elif args.data_root is None:
         ap.error("--source local requires --data-root")
 
@@ -99,6 +111,9 @@ def main() -> None:
             if args.source == "drive":
                 assert slides_id is not None and srv is not None
                 tiles, coords = _collect_drive(srv, slides_id, key, args.stage_dir, mpp)
+            elif args.source == "cache":
+                assert args.tiles_cache is not None
+                tiles, coords = _collect_cache(args.tiles_cache, key, mpp)
             else:
                 tiles, coords = _collect_local(args.data_root, dirs[i], mpp)
             if not tiles:
