@@ -81,9 +81,6 @@ tests/       unit tests for the shared package
 configs/     cohort configs + machine-config examples
 ```
 
-HPC orchestration (Slurm wrappers, the progress dashboard, cluster runbooks) is kept on disk but
-untracked; it is infrastructure, not part of the replication. See `AGENT.md`.
-
 ## Quick start
 
 ```bash
