@@ -66,29 +66,69 @@ evaluating `pop x inner_k` compact MLPs together with per-member early stopping 
 
 ## Benchmark arms
 
+`PRIMARY_ARMS` selects the literature-upgraded variants as the default benchmark suite, while all
+base algorithms remain registered in `ARMS` and `mmf_tmb/nic/registry.py` for direct variant
+comparison via `UTERUS_ARMS` or the notebook selector.
+
 | Arm | Search space | Algorithm |
 |---|---|---|
 | `vanilla` | none, all features | default MLP |
 | `filter` | none, within-cohort top 1,024 (+ all 20 HoVer-Net if present) | default MLP |
 | `transfer_l2sp` | none, organ-centered warm-start + L2-SP onto UCEC | two-stage MLP |
-| `fs_gwo`, `fs_gsk`, `fs_aco`, `fs_ga`, `fs_woa` | binary mask over pre-filtered columns | Grey Wolf, GSK, ACO, GA, WOA |
+| `fs_imowoa`, `fs_emofs`, `fs_aga`, `fs_bgwo2`, `fs_agsk`, `fs_aco` | binary mask over pre-filtered columns (primary suite) | IMOWOA, EMOFS-FFH, AGA, bGWO2, AGSK, MMAS-ACO |
+| `fs_woa`, `fs_ga`, `fs_gwo`, `fs_gsk` | binary mask (base comparators) | vanilla WOA, GA, bGWO1, GSK |
 | `control_fs_random` | binary mask | random search |
-| `hp_pso`, `hp_gwo`, `hp_gsk` | hidden, dropout, lr, weight decay (plus `alpha_hover`) | PSO, GWO, GSK |
+| `hp_pso`, `hp_gwo`, `hp_agsk`, `hp_gsk` | hidden, dropout, lr, weight decay (plus `alpha_hover`) | PSO, GWO, AGSK (primary), GSK |
 | `control_hp_random` | continuous head space | random search |
-| `bilevel_gwo`, `bilevel_gsk`, `bilevel_aco` | stateful alternating mask and hyperparameters | GWO/GSK/ACO + PSO |
+| `bilevel_imowoa`, `bilevel_agsk`, `bilevel_bgwo2`, `bilevel_emofs`, `bilevel_aco` | stateful alternating mask and hyperparameters (primary suite) | IMOWOA/bGWO2/EMOFS/ACO + PSO; AGSK + AGSK |
+| `bilevel_gwo`, `bilevel_gsk` | stateful alternating mask and hyperparameters (base comparators) | bGWO1/GSK + PSO |
 | `hovernet_only` | none, 20-d HoVer-Net block only (when provided) | default MLP |
 
 Every searched arm gets the same fitness budget (600 evaluations by default) and minimum feature
-support (`min_features=8`). Bilevel runs keep persistent optimiser instances across cycles so ACO
-pheromones and PSO velocities carry forward without regressing past the global incumbent.
+support (`min_features=8`). Multi-objective variants (`imowoa`, `emofs`) decompose the already
+evaluated scalar fitness into `(MAE - 0.3 * Spearman, selected / available)` with zero extra model
+fits, keeping evaluation counts identical across every arm. Bilevel runs keep persistent optimiser
+instances across cycles so ACO pheromones, Pareto archives, and PSO velocities carry forward
+without regressing past the global incumbent.
+
+## Algorithm variants and citations
+
+Single-objective wrappers on high-dimensional pathology features often collapse onto one noisy
+subset or stagnate under fixed mutation rates. **Each primary feature-selection arm uses a
+published multi-objective, adaptive, or crossover variant** while keeping its base algorithm
+available in `mmf_tmb/nic/registry.py`. Every arm writes its resolved bibliographic records into
+`run_manifest.json` from `mmf_tmb/nic/citations.py`.
+
+| Registry key | Variant | Key upgrade over base form | Citation |
+|---|---|---|---|
+| `imowoa` | IMOWOA | Bi-objective Pareto archive (`priority_set_1, 2, ...`), crowding-distance truncation, diverse leader roulette selection | Sharma, R., Sharma, K. & Bala, M. *Scientific Reports* 14, 25163 (2024). `doi:10.1038/s41598-024-75842-y` |
+| `woa` | Vanilla binary WOA | Single-leader encircling and spiral baseline comparator | Mirjalili, S. & Lewis, A. *Adv. Eng. Softw.* 95, 51-67 (2016). `doi:10.1016/j.advengsoft.2016.01.008` |
+| `emofs` | Two-stage EMOFS-FFH | Cardinality box constraint (`#F <= CF`), multi-run coarse Pareto search, Frequent Features Histogram (FFH) subspace refinement | Asilian Bidgoli, A., Rahnamayan, S., Dehkharghanian, T., Riasatian, A. & Tizhoosh, H. R. *IEEE Trans. Evol. Comput.* 27(1), 52-66 (2023). `doi:10.1109/TEVC.2022.3178299`; Deb, K. & Jain, H. *IEEE Trans. Evol. Comput.* 18(4), 577-601 (2014). `doi:10.1109/TEVC.2013.2281535` |
+| `aga` | Adaptive GA | Linearly increasing mutation schedule, rank-scaled roulette selection, double-point/uniform crossover, top-2 elitism, optional filter seeding | Roy, A., Saha, P., Gautam, N., Schwenker, F. & Sarkar, R. *Scientific Reports* 15, 4803 (2025). `doi:10.1038/s41598-025-86362-8`; Do, D. T. et al. *Scientific Reports* 12, 13412 (2022). `doi:10.1038/s41598-022-17707-w` |
+| `ga` | Standard binary GA | Tournament selection, uniform crossover, fixed `1/D` bit flips | Holland, J. H. *Adaptation in Natural and Artificial Systems*, MIT Press (1992). `doi:10.7551/mitpress/1090.001.0001` |
+| `bgwo2` | Crossover binary GWO | Independent per-leader binary moves, fitness-weighted 3-leader stochastic crossover, cosine decay, personal-best memory | Emary, E., Zawbaa, H. M. & Grosan, C. *Neurocomputing* 172, 371-381 (2016). `doi:10.1016/j.neucom.2015.06.083`; Hu, P., Pan, J.-S. & Chu, S.-C. *Knowledge-Based Systems* 195, 105746 (2020). `doi:10.1016/j.knosys.2020.105746` |
+| `gwo` | Base GWO / bGWO1 | Continuous alpha/beta/delta pack averaging | Mirjalili, S., Mirjalili, S. M. & Lewis, A. *Adv. Eng. Softw.* 69, 46-61 (2014). `doi:10.1016/j.advengsoft.2013.12.007` |
+| `agsk` | Adaptive GSK (binary & continuous) | Self-adaptive 4-setting `(Kf, Kr)` pool, heterogeneous per-individual `k_i`, `p = 0.05` senior partition, Linear Population Size Reduction | Mohamed, A. W., Hadi, A. A., Mohamed, A. K. & Awad, N. H. *IEEE CEC*, 1-8 (2020). `doi:10.1109/CEC48606.2020.9185901`; Agrawal, P., Ganesh, T. & Mohamed, A. W. *Neural Comput. Appl.* 33, 5989-6008 (2021). `doi:10.1007/s00521-020-05375-8` |
+| `gsk` | Base GSK (binary & continuous) | Fixed `kf = 0.5, kr = 0.9, k = 10` junior/senior knowledge sharing | Mohamed, A. W., Hadi, A. A. & Mohamed, A. K. *Int. J. Mach. Learn. Cybern.* 11, 1501-1529 (2020). `doi:10.1007/s13042-019-01053-x` |
+| `aco` | Node-wise MMAS-ACO | Bounded pheromones with within-cohort block-equalized Spearman heuristic | Stutzle, T. & Hoos, H. H. *Future Gener. Comput. Syst.* 16(8), 889-914 (2000). `doi:10.1016/S0167-739X(00)00043-1` |
+| `pso` | Inertia-clamped PSO | Velocity-clamped continuous hyperparameter swarm | Kennedy, J. & Eberhart, R. *Proc. ICNN'95* 4, 1942-1948 (1995). `doi:10.1109/ICNN.1995.488968`; Shi, Y. & Eberhart, R. *Proc. IEEE ICEC*, 69-73 (1998). `doi:10.1109/ICEC.1998.699146` |
+| `random` | Random search control | Matched-budget uniform sampling | Bergstra, J. & Bengio, Y. *JMLR* 13(10), 281-305 (2012). `doi:10.5555/2188385.2188395` |
+
+The hybrid filter-then-wrapper design follows Almugren & Alshamlan (2019, *IEEE Access* 7,
+78533-78548, `doi:10.1109/ACCESS.2019.2922987`). Supervised linear projection methods such as OKEN
+(Oskouei et al. 2025, *Bioengineering* 12(7), 733, `doi:10.3390/bioengineering12070733`) were
+reviewed and left out of the discrete mask arms because dense projection matrices mix backbones and
+nuclear features, removing direct per-feature SHAP attribution.
 
 ## Code layout
 
 ```
 mmf_tmb/nic/            modular optimisers behind Optimizer.run(fitness)
   base.py               BudgetedFitness (with evaluate_batch), repair_mask
-  binary/               gwo.py gsk.py aco.py ga.py woa.py
-  continuous/           pso.py gwo_cont.py gsk_cont.py
+  pareto.py             non-dominated sorting, crowding distance, roulette leader selection
+  citations.py          structured bibliographic metadata and DOIs per optimiser key
+  binary/               imowoa.py emofs.py aga.py bgwo2.py agsk.py aco.py gwo.py gsk.py ga.py woa.py
+  continuous/           pso.py gwo_cont.py gsk_cont.py agsk_cont.py
   random_search.py      matched budget controls
   bilevel.py            stateful alternating mask / hyperparameter cycles
   registry.py           name-to-class lookup
