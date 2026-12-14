@@ -1,7 +1,14 @@
-"""Binary Grey Wolf Optimiser (Mirjalili et al. 2014; Emary et al. 2016 bGWO).
+"""Binary Grey Wolf Optimiser, Approach 1 (bGWO1: continuous pack averaging + sigmoid transfer).
 
 Maintains persistent all-time top-3 binary leader masks (alpha, beta, delta) across generations
-and binarises continuous pack updates with a sigmoid transfer.
+and binarises averaged pack updates with a sigmoid transfer. For the three-leader stochastic
+crossover variant (bGWO2; Emary et al. 2016; Hu et al. 2020), see `bgwo2.py`.
+
+References:
+- Mirjalili, S., Mirjalili, S. M. & Lewis, A. Grey Wolf Optimizer. Advances in Engineering
+  Software 69, 46-61 (2014). doi:10.1016/j.advengsoft.2013.12.007
+- Emary, E., Zawbaa, H. M. & Grosan, C. Binary grey wolf optimization approaches for feature
+  selection. Neurocomputing 172, 371-381 (2016). doi:10.1016/j.neucom.2015.06.083
 """
 from __future__ import annotations
 

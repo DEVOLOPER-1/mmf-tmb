@@ -33,6 +33,10 @@ class _MaskStageFitness:
         self._phi = phi
         self._batch = getattr(joint, "batch_mask", None)
 
+    @property
+    def sparsity_weight(self) -> float:
+        return float(getattr(self._joint, "sparsity_weight", 0.0))
+
     def __call__(self, mask: np.ndarray) -> float:
         return float(self._joint(mask, self._phi))
 

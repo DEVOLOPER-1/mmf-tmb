@@ -1,8 +1,12 @@
-"""Binary Whale Optimisation Algorithm (Mirjalili and Lewis 2016; sigmoid transfer).
+"""Vanilla Binary Whale Optimisation Algorithm (Mirjalili & Lewis 2016; sigmoid transfer).
 
-Whales either encircle the best binary phenotype, search around a random whale (when |A| >= 1),
-or follow a logarithmic spiral toward the best. Used for histopathology feature selection by
-Sharma et al. 2024, which is why it is in the benchmark.
+Single-objective baseline comparator: whales encircle a single best binary phenotype, search
+around a random whale (when |A| >= 1), or follow a logarithmic spiral toward the best.
+For the multi-objective Pareto archive variant of Sharma, Sharma & Bala (2024), see `imowoa.py`.
+
+References:
+- Mirjalili, S. & Lewis, A. The Whale Optimization Algorithm. Advances in Engineering Software
+  95, 51-67 (2016). doi:10.1016/j.advengsoft.2016.01.008
 """
 from __future__ import annotations
 

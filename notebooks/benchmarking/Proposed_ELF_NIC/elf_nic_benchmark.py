@@ -30,7 +30,7 @@ with app.setup:
     from mmf_tmb.proposed import data as proposed_data
     from mmf_tmb.proposed import explain as proposed_explain
     from mmf_tmb.proposed import stats as proposed_stats
-    from mmf_tmb.proposed.pipeline import ARMS, RunConfig
+    from mmf_tmb.proposed.pipeline import ARMS, PRIMARY_ARMS, RunConfig
     from mmf_tmb.proposed.report import run_and_write, write_cross_arm_tables
 
     SPLIT_FILE = Path(os.environ.get("UTERUS_SPLIT_FILE", "splits/track_d.csv"))
@@ -81,10 +81,11 @@ def _():
     _avail_arms = [
         _a for _a in ARMS if (_a != "hovernet_only" or HOVERNET_PATH is not None)
     ]
+    _primary_avail = [_a for _a in PRIMARY_ARMS if _a in _avail_arms]
     _default = (
         [_a.strip() for _a in os.environ["UTERUS_ARMS"].split(",") if _a.strip() in _avail_arms]
         if os.environ.get("UTERUS_ARMS")
-        else (_avail_arms if HEADLESS else ["vanilla", "filter", "fs_gwo", "fs_gsk"])
+        else (_primary_avail if HEADLESS else ["vanilla", "filter", "fs_imowoa", "fs_agsk", "fs_bgwo2"])
     )
     arm_picker = mo.ui.multiselect(options=_avail_arms, value=_default, label="arms")
     budget = mo.ui.number(

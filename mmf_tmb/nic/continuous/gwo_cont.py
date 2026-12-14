@@ -2,6 +2,10 @@
 
 Maintains persistent all-time top-3 leaders (alpha, beta, delta) and persists pack positions
 across bilevel cycles.
+
+References:
+- Mirjalili, S., Mirjalili, S. M. & Lewis, A. Grey Wolf Optimizer. Advances in Engineering
+  Software 69, 46-61 (2014). doi:10.1016/j.advengsoft.2013.12.007
 """
 from __future__ import annotations
 

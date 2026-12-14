@@ -58,12 +58,20 @@ def splits_frame(data):
         "transfer_l2sp",
         "fs_aco",
         "fs_gsk",
+        "fs_imowoa",
+        "fs_emofs",
+        "fs_aga",
+        "fs_bgwo2",
+        "fs_agsk",
         "hp_pso",
         "hp_gwo",
         "hp_gsk",
+        "hp_agsk",
         "bilevel_gwo",
         "bilevel_gsk",
         "bilevel_aco",
+        "bilevel_imowoa",
+        "bilevel_agsk",
         "control_fs_random",
         "control_hp_random",
     ],
@@ -239,11 +247,14 @@ def test_run_and_write_resume_cross_arm_and_explain(tmp_path):
     assert r1_cached["shap_mod_df"].height > 0 and r1_cached["shap_feat_df"].height > 0
 
     r2 = run_and_write(ARMS["hovernet_only"], loaded, CFG, out_dir, splits_p, emb_p, n_boot=20)
-    results = {"filter": r1_cached, "hovernet_only": r2}
+    r3 = run_and_write(ARMS["fs_imowoa"], loaded, CFG, out_dir, splits_p, emb_p, n_boot=20)
+    manifest_imowoa = json.loads((out_dir / "fs_imowoa" / "run_manifest.json").read_text(encoding="utf-8"))
+    assert any(c["doi"] == "10.1038/s41598-024-75842-y" for c in manifest_imowoa["citations"])
+    results = {"filter": r1_cached, "hovernet_only": r2, "fs_imowoa": r3}
     summary_df, paired_df = write_cross_arm_tables(results, out_dir)
     assert (out_dir / "ablation_results_summary.csv").is_file()
     assert (out_dir / "paired_vs_reference.csv").is_file()
-    assert summary_df.height == 2 and paired_df.height == 1
+    assert summary_df.height == 3 and paired_df.height == 2
 
     stab_df = export_feature_stability({k: v["reports"] for k, v in results.items()}, loaded, out_dir)
     assert stab_df.height > 0 and (out_dir / "selected_feature_stability.csv").is_file()

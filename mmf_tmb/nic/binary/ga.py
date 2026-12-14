@@ -1,4 +1,12 @@
-"""Genetic algorithm for feature selection: tournament selection, uniform crossover, bit flips."""
+"""Standard Genetic Algorithm for binary feature selection: tournament selection, uniform crossover,
+and fixed 1/D bit-flip mutation.
+
+For the adaptive-mutation, filter-seeded variant (Roy et al. 2025; Do et al. 2022), see `aga.py`.
+
+References:
+- Holland, J. H. Adaptation in Natural and Artificial Systems. MIT Press (1992).
+  doi:10.7551/mitpress/1090.001.0001
+"""
 from __future__ import annotations
 
 import numpy as np

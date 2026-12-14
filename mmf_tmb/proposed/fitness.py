@@ -187,6 +187,10 @@ class _MaskFitnessObj:
         self._cv = cv
         self._cfg = cfg
 
+    @property
+    def sparsity_weight(self) -> float:
+        return float(self._cv.lam)
+
     def __call__(self, mask: np.ndarray) -> float:
         return self._cv.score(mask, self._cfg)
 
@@ -210,6 +214,10 @@ class _HyperFitnessObj:
 class _JointFitnessObj:
     def __init__(self, cv: InnerCV):
         self._cv = cv
+
+    @property
+    def sparsity_weight(self) -> float:
+        return float(self._cv.lam)
 
     def __call__(self, mask: np.ndarray, phi: np.ndarray) -> float:
         return self._cv.score(mask, decode(phi, has_hovernet=self._cv.has_hovernet))

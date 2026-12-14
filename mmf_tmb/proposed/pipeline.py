@@ -54,13 +54,47 @@ ARMS: dict[str, Arm] = {
     "vanilla": Arm("vanilla", prefilter=False),
     "filter": Arm("filter"),
     "transfer_l2sp": Arm("transfer_l2sp", prefilter=False, transfer=True),
-    **{f"fs_{n}": Arm(f"fs_{n}", mask_search=n) for n in ("gwo", "gsk", "aco", "ga", "woa")},
+    # Literature-improved feature-selection variants (default benchmark suite)
+    **{
+        f"fs_{n}": Arm(f"fs_{n}", mask_search=n)
+        for n in ("imowoa", "emofs", "aga", "bgwo2", "agsk", "aco")
+    },
+    # Base binary comparators retained for head-to-head variant switching
+    **{f"fs_{n}": Arm(f"fs_{n}", mask_search=n) for n in ("gwo", "gsk", "ga", "woa")},
     "control_fs_random": Arm("control_fs_random", mask_search="random"),
-    **{f"hp_{n}": Arm(f"hp_{n}", head_search=n) for n in ("pso", "gwo", "gsk")},
+    **{f"hp_{n}": Arm(f"hp_{n}", head_search=n) for n in ("pso", "gwo", "agsk", "gsk")},
     "control_hp_random": Arm("control_hp_random", head_search="random"),
-    **{f"bilevel_{n}": Arm(f"bilevel_{n}", mask_search=n, bilevel=True) for n in ("gwo", "gsk", "aco")},
+    "bilevel_imowoa": Arm("bilevel_imowoa", mask_search="imowoa", bilevel=True),
+    "bilevel_agsk": Arm("bilevel_agsk", mask_search="agsk", head_search="agsk", bilevel=True),
+    "bilevel_bgwo2": Arm("bilevel_bgwo2", mask_search="bgwo2", bilevel=True),
+    "bilevel_emofs": Arm("bilevel_emofs", mask_search="emofs", bilevel=True),
+    "bilevel_aco": Arm("bilevel_aco", mask_search="aco", bilevel=True),
+    "bilevel_gwo": Arm("bilevel_gwo", mask_search="gwo", bilevel=True),
+    "bilevel_gsk": Arm("bilevel_gsk", mask_search="gsk", bilevel=True),
     "hovernet_only": Arm("hovernet_only", prefilter=False, only_block="hovernet"),
 }
+
+PRIMARY_ARMS: tuple[str, ...] = (
+    "vanilla",
+    "filter",
+    "transfer_l2sp",
+    "fs_imowoa",
+    "fs_emofs",
+    "fs_aga",
+    "fs_bgwo2",
+    "fs_agsk",
+    "fs_aco",
+    "control_fs_random",
+    "hp_pso",
+    "hp_gwo",
+    "hp_agsk",
+    "control_hp_random",
+    "bilevel_imowoa",
+    "bilevel_agsk",
+    "bilevel_bgwo2",
+    "bilevel_aco",
+    "hovernet_only",
+)
 
 
 @dataclass(frozen=True)
@@ -155,8 +189,8 @@ def _search(
     pdim = phi_dim(has_hv)
     phi0 = encode(DEFAULT_HEAD, has_hovernet=has_hv)
 
-    def _aco_params() -> dict:
-        if arm.mask_search != "aco":
+    def _mask_params() -> dict:
+        if arm.mask_search not in {"aco", "aga", "imowoa", "emofs"}:
             return {}
         sub = x_full[:, cols]
         return {"heuristic": block_heuristic(within_cohort_spearman(sub, y_log, cohort), sub_blocks)}
@@ -173,12 +207,13 @@ def _search(
             seed=seed,
             mask0=None,
             phi0=phi0,
-            binary_params=_aco_params(),
+            continuous_name=arm.head_search or "pso",
+            binary_params=_mask_params(),
         )
         return res.mask, decode(res.phi, has_hovernet=has_hv), res.n_evals, res.history
 
     if arm.mask_search is not None:
-        opt = make(arm.mask_search, SearchSpace("binary", len(cols)), cfg.budget, seed, **_aco_params())
+        opt = make(arm.mask_search, SearchSpace("binary", len(cols)), cfg.budget, seed, **_mask_params())
         res = opt.run(cv.mask_fitness())
         return res.best_x.astype(bool), DEFAULT_HEAD, res.n_evals, res.history
 

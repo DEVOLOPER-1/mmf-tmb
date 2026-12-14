@@ -53,6 +53,10 @@ class BudgetedFitness:
     def exhausted(self) -> bool:
         return self.n_evals >= self.budget
 
+    @property
+    def sparsity_weight(self) -> float:
+        return float(getattr(self._fitness, "sparsity_weight", 0.0))
+
     def _record(self, x: np.ndarray, value: float) -> float:
         value = float(value)
         self.n_evals += 1

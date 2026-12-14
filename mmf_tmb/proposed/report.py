@@ -20,6 +20,7 @@ from mmf_tmb.evaluation import (
     load_splits,
     regression_metrics,
 )
+from mmf_tmb.nic.citations import citations_for_keys
 from mmf_tmb.proposed.data import Dataset
 from mmf_tmb.proposed.pipeline import Arm, ArmOutput, RunConfig, run_arm
 from mmf_tmb.proposed.stats import jaccard_stability, paired_vs_reference
@@ -175,9 +176,11 @@ def run_and_write(
     block_widths = {
         name: sl.stop - sl.start for name, sl in zip(data.block_names, data.blocks, strict=True)
     }
+    head_key = ("pso" if (arm.bilevel and not arm.head_search) else arm.head_search)
     manifest = {
         "arm": asdict(arm),
         "config": asdict(cfg),
+        "citations": citations_for_keys(arm.mask_search, head_key),
         "split_file": str(split_path),
         "split_sha256": split_sha,
         "embeddings_sha256": emb_sha,

@@ -1,5 +1,9 @@
-"""Continuous Gaining-Sharing Knowledge-based algorithm over [0, 1]^dim
-(Mohamed, Hadi & Mohamed 2020, Int J Mach Learn Cybern 11:1501-1529).
+"""Continuous Gaining-Sharing Knowledge-based algorithm over [0, 1]^dim.
+
+References:
+- Mohamed, A. W., Hadi, A. A. & Mohamed, A. K. Gaining-sharing knowledge based algorithm for
+  solving optimization problems: a novel nature-inspired algorithm. Int. J. Mach. Learn. Cybern.
+  11, 1501-1529 (2020). doi:10.1007/s13042-019-01053-x
 """
 from __future__ import annotations
 

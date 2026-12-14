@@ -1,4 +1,4 @@
-"""Node-wise binary Ant Colony Optimisation for feature selection.
+"""Node-wise binary MAX-MIN Ant System (MMAS-ACO) for feature selection.
 
 One pheromone value per feature. An ant includes feature j with probability
     p_j = tau_j^a * eta_j^b / (tau_j^a * eta_j^b + (1 - tau_j)^a)
@@ -6,6 +6,10 @@ where eta_j is a heuristic desirability (for example within-cohort |Spearman| wi
 min-max normalised inside each backbone block so one block cannot dominate). Pheromones start at
 neutral tau0 = 0.5 unless warm-started across bilevel cycles, reinforce a blend of iteration-best
 and global-best masks at rate rho, and stay inside [tau_min, tau_max] as in MAX-MIN ant systems.
+
+References:
+- Stutzle, T. & Hoos, H. H. MAX-MIN Ant System. Future Generation Computer Systems 16(8),
+  889-914 (2000). doi:10.1016/S0167-739X(00)00043-1
 """
 from __future__ import annotations
 

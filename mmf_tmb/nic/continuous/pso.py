@@ -1,7 +1,13 @@
-"""Particle Swarm Optimisation over the unit cube, with velocity clamping.
+"""Inertia-weighted Particle Swarm Optimisation over the unit cube, with velocity clamping.
 
 Persists swarm state (pos_, vel_, pbest_) across bilevel cycles so Stage B warm-starts cleanly
 instead of discarding swarm momentum when the feature mask updates.
+
+References:
+- Kennedy, J. & Eberhart, R. Particle swarm optimization. Proc. ICNN'95 4, 1942-1948 (1995).
+  doi:10.1109/ICNN.1995.488968
+- Shi, Y. & Eberhart, R. A modified particle swarm optimizer. Proc. IEEE ICEC, 69-73 (1998).
+  doi:10.1109/ICEC.1998.699146
 """
 from __future__ import annotations
 

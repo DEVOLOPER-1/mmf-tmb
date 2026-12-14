@@ -187,3 +187,72 @@ def test_bilevel_does_not_seed_all_ones_and_forwards_aco_heuristic():
     assert res.n_evals == 120
     assert len(res.history) == 120
     assert all(b <= a for a, b in zip(res.history, res.history[1:], strict=False))
+
+
+def test_pareto_non_dominated_sort_and_crowding():
+    from mmf_tmb.nic.pareto import crowding_distance, non_dominated_sort, pareto_select
+
+    # Front 0: (0.1, 0.5), (0.2, 0.3), (0.4, 0.1). Front 1: (0.3, 0.4), (0.5, 0.2). Front 2: (0.6, 0.6).
+    obj = np.array(
+        [
+            [0.1, 0.5],
+            [0.2, 0.3],
+            [0.4, 0.1],
+            [0.3, 0.4],
+            [0.5, 0.2],
+            [0.6, 0.6],
+        ]
+    )
+    fronts = non_dominated_sort(obj)
+    assert [set(f.tolist()) for f in fronts] == [{0, 1, 2}, {3, 4}, {5}]
+    cd = crowding_distance(obj, fronts[0])
+    assert np.isinf(cd[0]) and np.isinf(cd[2]) and np.isfinite(cd[1]) and cd[1] > 0.0
+    sel, ranks, _ = pareto_select(obj, k=4)
+    assert len(sel) == 4
+    assert set(sel[:3].tolist()) == {0, 1, 2}
+    assert ranks[3] == 1
+
+
+@pytest.mark.parametrize("name", ["imowoa", "emofs"])
+def test_imowoa_and_emofs_consume_zero_extra_calls_and_use_sparsity_weight(name):
+    calls = {"n": 0}
+    heuristic = np.linspace(1.0, 0.1, DIM)
+
+    class SparsityObj:
+        sparsity_weight = 0.05
+
+        def __call__(self, mask):
+            calls["n"] += 1
+            return mask_fitness(mask)
+
+    res = make(name, SearchSpace("binary", DIM), 240, seed=11, heuristic=heuristic).run(SparsityObj())
+    assert calls["n"] == res.n_evals == 240
+    assert len(res.history) == 240
+    assert res.best_x.any()
+
+
+def test_agsk_adapts_pool_probabilities_and_lpsr():
+    opt_b = make("agsk", SearchSpace("binary", DIM), 300, seed=9)
+    res_b = opt_b.run(mask_fitness)
+    assert res_b.n_evals == 300
+    assert np.isclose(opt_b.kw_p_.sum(), 1.0)
+    assert np.all(opt_b.kw_p_ >= 0.05 - 1e-9)
+    assert len(opt_b.pos_) < 20  # LPSR reduced population from 20 toward 12
+
+    opt_c = make("agsk", SearchSpace("continuous", 6), 240, seed=9)
+    res_c = opt_c.run(sphere)
+    assert res_c.n_evals == 240
+    assert np.isclose(opt_c.kw_p_.sum(), 1.0)
+    assert np.all(opt_c.kw_p_ >= 0.05 - 1e-9)
+    assert len(opt_c.pos_) < 12  # LPSR reduced population from 12 toward 6
+
+
+def test_citations_cover_every_registered_optimizer():
+    from mmf_tmb.nic import CITATIONS, citations_for_keys
+
+    all_keys = set(BINARY) | set(CONTINUOUS) | {"random"}
+    for key in all_keys:
+        assert key in CITATIONS and len(CITATIONS[key]) >= 1
+        entries = citations_for_keys(key)
+        assert len(entries) >= 1
+        assert all(isinstance(e["doi"], str) and "/" in e["doi"] for e in entries)
