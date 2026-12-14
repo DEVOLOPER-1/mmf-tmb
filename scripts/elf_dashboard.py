@@ -1,9 +1,10 @@
 """Live progress page for the ELF foundation-model extraction chunks (Track D, 10x).
 
-Read-only, stdlib only, recomputed per request. The extraction writes per-slide patch h5 under
-/tmp/elf_patch/<elf_flag>/<dataset>/h5_files and, after pooling+conversion, per-slide npy under
-/tmp/elf_store/<fm>. This page counts both, shows the running chunk's log tail, and how many
-chunks have finished. Run on the compute node (the stores are node-local /tmp).
+Read-only, stdlib only, recomputed per request. The launcher works in sub-batches: extract ~20
+slides -> ELF pool -> convert -> upload -> prune patch h5. So patch h5 are TRANSIENT (only the
+in-flight sub-batch exists on disk); the durable, cumulative progress is the per-slide pooled npy
+under /tmp/elf_store/<fm>. The headline therefore counts pooled npy (min across the five models),
+not patch h5. Run on the compute node (the stores are node-local /tmp).
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ START = time.time()
 # patch dir uses the ELF flag; store dir uses the short fm name
 FMS = [("uni", "uni"), ("conch_v1_5", "conch"), ("gigapath", "gigapath"),
        ("virchow2", "virchow2"), ("h0", "h0")]
-ENC_RE = re.compile(r"\[w\d+\]\[(\d+)\]\s+(\S+)\s+(\S+)\s+->\s+\((\d+),\s*(\d+)\)")
+ENC_RE = re.compile(r"\[w\d+\]\[\d+\]\s+(\S+)\s+(\S+)\s+->\s+\((\d+),\s*(\d+)\)")
 
 
 def _count(d: Path, pat: str) -> int:
@@ -56,34 +57,35 @@ def snapshot() -> dict:
         h5 = _count(PATCH / flag / DATASET / "h5_files", "*.h5")
         npy = _count(STORE / fm, "*.npy")
         per[fm] = (h5, npy)
-    encoded = min((h5 for h5, _ in per.values()), default=0)
     pooled = min((npy for _, npy in per.values()), default=0)
+    inflight = min((h5 for h5, _ in per.values()), default=0)
     tiles = _count(TILES, "*")
     log = _latest_log()
-    tail, last = "", ""
+    tail, last, processed = "", "", 0
     if log:
         text = _tail(log)
         lines = [ln for ln in text.splitlines() if ln.strip()]
         last = lines[-1][:200] if lines else ""
+        pm = re.findall(r"processed=(\d+)", text)
+        if pm:
+            processed = int(pm[-1])
         m = None
         for ln in reversed(lines):
             m = ENC_RE.search(ln)
             if m:
                 break
         if m:
-            tail = f"slide {m.group(1)} | {m.group(2)} {m.group(3)} | {m.group(4)} patches x {m.group(5)}-d"
-    chunks_done = len(list(REPO.glob("elf-embed_*.out")))
-    pct = 100.0 * encoded / TOTAL if TOTAL else 0.0
-    return {"per": per, "encoded": encoded, "pooled": pooled, "tiles": tiles,
-            "total": TOTAL, "pct": pct, "tail": tail, "last": last,
-            "log": log.name if log else "", "chunks": chunks_done,
-            "uptime": int(time.time() - START)}
+            tail = f"{m.group(1)} {m.group(2)} | {m.group(3)} patches x {m.group(4)}-d"
+    pct = 100.0 * pooled / TOTAL if TOTAL else 0.0
+    return {"per": per, "pooled": pooled, "inflight": inflight, "tiles": tiles,
+            "total": TOTAL, "pct": pct, "tail": tail, "last": last, "processed": processed,
+            "log": log.name if log else "", "uptime": int(time.time() - START)}
 
 
 def render() -> str:
     s = snapshot()
     rows = "".join(
-        f"<tr><td>{html.escape(fm)}</td><td>{h5} / {s['total']}</td><td>{npy}</td></tr>"
+        f"<tr><td>{html.escape(fm)}</td><td>{npy} / {s['total']}</td><td>{h5}</td></tr>"
         for fm, (h5, npy) in s["per"].items()
     )
     return f"""<!doctype html><html><head><meta charset="utf-8">
@@ -103,11 +105,11 @@ def render() -> str:
 </style></head><body><div class="wrap">
 <h1>ELF foundation-model extraction - Track D ({html.escape(DATASET)})</h1>
 <div class="sub">5 backbones resident per slide | {s['total']} slides | refreshes every 30 s</div>
-<div class="num">{s['encoded']} <span style="font-size:16px;color:#8b93a1">/ {s['total']} slides encoded (all 5 models)</span></div>
+<div class="num">{s['pooled']} <span style="font-size:16px;color:#8b93a1">/ {s['total']} slides pooled (all 5 models)</span></div>
 <div class="bar"><div class="fill"></div></div>
-<div class="sub">{s['pct']:.1f}% | pooled to npy: {s['pooled']} | tiles staged: {s['tiles']} | server up {s['uptime'] // 60} min</div>
-<table><tr><th>model</th><th>patch h5</th><th>npy pooled</th></tr>{rows}</table>
-<div class="mono">current chunk: {html.escape(s['log'])}<br>last encode: {html.escape(s['tail'] or 'starting...')}<br>last log line: {html.escape(s['last'] or 'starting...')}</div>
+<div class="sub">{s['pct']:.1f}% | in-flight patch h5: {s['inflight']} | tiles staged: {s['tiles']} | chunk processed: {s['processed']} | server up {s['uptime'] // 60} min</div>
+<table><tr><th>model</th><th>pooled npy (done)</th><th>in-flight h5</th></tr>{rows}</table>
+<div class="mono">current chunk: {html.escape(s['log'])}<br>encoding now: {html.escape(s['tail'] or 'starting...')}<br>last log line: {html.escape(s['last'] or 'starting...')}</div>
 </div></body></html>"""
 
 
