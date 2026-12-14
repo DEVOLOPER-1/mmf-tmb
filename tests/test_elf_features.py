@@ -10,7 +10,12 @@ from PIL import Image
 
 from mmf_tmb.elf_features.io import elf_dir_to_npy, read_elf_features_dim, write_patch_h5
 from mmf_tmb.elf_features.specs import FM_SPECS
-from mmf_tmb.elf_features.tiles import iter_slide_tiles, parse_xy, resample_to_mpp
+from mmf_tmb.elf_features.tiles import (
+    iter_slide_tiles,
+    parse_xy,
+    resample_to_mpp,
+    stitch_2x2_to_256um,
+)
 from mmf_tmb.proposed.data import BACKBONES
 
 
@@ -83,3 +88,33 @@ def test_resample_noop_at_native_and_scale():
     assert resample_to_mpp(t, 0.5, 0.5) is t
     out = resample_to_mpp(t, 0.5, 1.0)  # 20X -> 10X halves the pixel span
     assert out.shape == (128, 128, 3)
+
+
+def test_stitch_2x2_to_256um_cuts_count_4x_and_handles_isolated():
+    tiles = {}
+    for gx in range(4):
+        for gy in range(4):
+            tiles[(gx * 256, gy * 256)] = np.full((256, 256, 3), 50, dtype=np.uint8)
+    stitched, coords = stitch_2x2_to_256um(tiles, tile_px=256)
+    assert len(stitched) == 4 and len(coords) == 4
+    assert all(arr.shape == (256, 256, 3) for arr in stitched)
+    assert coords == [(0, 0), (0, 512), (512, 0), (512, 512)]
+
+    # Isolated single tile lands on white background without crashing
+    iso_tiles, iso_coords = stitch_2x2_to_256um({(1024, 1024): np.zeros((256, 256, 3), dtype=np.uint8)})
+    assert len(iso_tiles) == 1 and iso_coords == [(1024, 1024)]
+    assert iso_tiles[0].shape == (256, 256, 3)
+    assert iso_tiles[0][200, 200, 0] == 255  # untouched quadrant stays white background
+
+
+def test_stitch_2x2_to_256um_handles_40x_level0_stride_512():
+    """40X slides (0.25 um/px) store level-0 coords with step0=512; 2x2 must still stitch 4->1."""
+    tiles = {}
+    for col in range(4):
+        for row in range(4):
+            tiles[(col * 512, row * 512)] = np.full((256, 256, 3), 40, dtype=np.uint8)
+    stitched, coords = stitch_2x2_to_256um(tiles, tile_px=256)
+    assert len(stitched) == 4 and len(coords) == 4
+    assert coords == [(0, 0), (0, 1024), (1024, 0), (1024, 1024)]
+    # All 4 quadrants filled with intensity 40 (not 75% white background 255).
+    assert all(float(arr.mean()) < 60.0 for arr in stitched)

@@ -1,23 +1,11 @@
 """Extract per-slide patch features for ELF foundation model(s) from the Track A tile store.
 
-Writes <out-root>/<elf_flag>/track_d/h5_files/<slide_key>.h5 (dataset 'features' [N, C]) — the
-layout ELF's extract_multiple_model_slide_embedding.py expects. GPL-clean: only HF encoders run
+Writes <out-root>/<elf_flag>/<dataset>/h5_files/<slide_key>.h5 (dataset 'features' [N, C]),
+matching ELF's extract_multiple_model_slide_embedding.py layout. GPL-clean: only HF encoders run
 here; ELF's own slide-pooling script runs separately outside the repo.
 
---fm all loads ALL five encoders resident on the GPU (they fit the 20 GB MIG slice: ~7 GB fp16
-weights total) and reads each slide's tiles ONCE, encoding through every model — saving 5x tile
-I/O and model reloads vs a per-model loop. NOTE: this shares one GPU's SMs, so it cuts I/O and
-load overhead, NOT the summed forward-pass compute; true throughput parallelism needs multiple
-GPUs (--workers N, one MIG slice each), which the account currently caps at 1 GPU/job.
-
-Tile sources:
-  --source local  --data-root <parent of wsi_tiles/>
-  --source cache  --tiles-cache <dir>   (dir of <slide_key>/tiles.tar; stage once with stage_elf_tiles.py)
-  --source drive  --drive-tiles-folder <id>  (materialize one slide's tiles.tar, encode, prune)
-
-Resumable: a slide is skipped once its h5 exists (per model); --limit N processes the first N
-pending slides, so successive chunked jobs resume where the last stopped. Tiles are 0.5 um/px
-(20X), matching all five FMs' native training magnification. Encoders need gated weights+HF_TOKEN.
+Default FoV is `--fov 10x` (2x2 stitched 256 um FoV, dataset `track_d_10x`), matching upstream
+ELF pretraining and cutting single-GPU compute ~4x vs `--fov 20x` (dataset `track_d`).
 """
 from __future__ import annotations
 
@@ -32,7 +20,7 @@ import polars as pl
 from mmf_tmb.elf_features.encoders import encode_slide, make_encoder
 from mmf_tmb.elf_features.io import write_patch_h5
 from mmf_tmb.elf_features.specs import FM_SPECS
-from mmf_tmb.elf_features.tiles import iter_slide_tiles, resample_to_mpp
+from mmf_tmb.elf_features.tiles import iter_slide_tiles, resample_to_mpp, stitch_2x2_to_256um
 from mmf_tmb.evaluation import load_splits
 
 
@@ -40,33 +28,26 @@ def _h5_path(out_root: str, dataset: str, fm: str, key: str) -> Path:
     return Path(out_root) / FM_SPECS[fm].elf_flag / dataset / "h5_files" / f"{key}.h5"
 
 
-def _collect_local(data_root: Path, sdir: str, mpp: float):
+def _collect_from_dir(slide_dir: Path, mpp: float, fov: str):
+    if fov == "10x":
+        tiles_by_xy = {
+            (x, y): resample_to_mpp(t, mpp, 0.5) for x, y, t in iter_slide_tiles(slide_dir)
+        }
+        return stitch_2x2_to_256um(tiles_by_xy)
     tiles, coords = [], []
-    for x, y, t in iter_slide_tiles(data_root / sdir):
+    for x, y, t in iter_slide_tiles(slide_dir):
         tiles.append(resample_to_mpp(t, mpp, 0.5))
         coords.append((x, y))
     return tiles, coords
 
 
-def _collect_cache(tiles_cache: Path, key: str, mpp: float):
-    tiles, coords = [], []
-    for x, y, t in iter_slide_tiles(Path(tiles_cache) / key):
-        tiles.append(resample_to_mpp(t, mpp, 0.5))
-        coords.append((x, y))
-    return tiles, coords
-
-
-def _collect_drive(srv, slides_id: str, key: str, stage_dir: Path, mpp: float):
+def _collect_drive(srv, slides_id: str, key: str, stage_dir: Path, mpp: float, fov: str):
     from mmf_tmb.elf_features.drive import download_tiles_tar
 
     local = stage_dir / key
     download_tiles_tar(srv, slides_id, key, local)
     try:
-        tiles, coords = [], []
-        for x, y, t in iter_slide_tiles(local):
-            tiles.append(resample_to_mpp(t, mpp, 0.5))
-            coords.append((x, y))
-        return tiles, coords
+        return _collect_from_dir(local, mpp, fov)
     finally:
         shutil.rmtree(local, ignore_errors=True)
 
@@ -80,7 +61,7 @@ def _run_shard(rank: int, tasks: list, cfg: dict, slides_id: str | None) -> None
         device = f"cuda:{rank % torch.cuda.device_count()}" if torch.cuda.is_available() else "cpu"
     needed = sorted({fm for _, _, _, pending in tasks for fm in pending})
     encoders = {fm: make_encoder(fm, device) for fm in needed}
-    print(f"[w{rank}] loaded {needed} on {device}", flush=True)
+    print(f"[w{rank}] loaded {needed} on {device} (fov={cfg['fov']})", flush=True)
     srv = None
     if cfg["source"] == "drive":
         from mmf_tmb.elf_features.drive import drive_service
@@ -90,11 +71,13 @@ def _run_shard(rank: int, tasks: list, cfg: dict, slides_id: str | None) -> None
     for key, sdir, mpp, pending in tasks:
         if cfg["source"] == "drive":
             assert srv is not None and slides_id is not None
-            tiles, coords = _collect_drive(srv, slides_id, key, Path(cfg["stage_dir"]), mpp)
+            tiles, coords = _collect_drive(
+                srv, slides_id, key, Path(cfg["stage_dir"]), mpp, cfg["fov"]
+            )
         elif cfg["source"] == "cache":
-            tiles, coords = _collect_cache(Path(cfg["tiles_cache"]), key, mpp)
+            tiles, coords = _collect_from_dir(Path(cfg["tiles_cache"]) / key, mpp, cfg["fov"])
         else:
-            tiles, coords = _collect_local(Path(cfg["data_root"]), sdir, mpp)
+            tiles, coords = _collect_from_dir(Path(cfg["data_root"]) / sdir, mpp, cfg["fov"])
         if not tiles:
             print(f"[w{rank}] WARN no tiles for {key}", flush=True)
             continue
@@ -109,7 +92,10 @@ def _run_shard(rank: int, tasks: list, cfg: dict, slides_id: str | None) -> None
             if feats.shape[1] != FM_SPECS[fm].patch_dim:
                 raise ValueError(f"{key}: {fm} width {feats.shape[1]} != {FM_SPECS[fm].patch_dim}")
             write_patch_h5(out, feats, coords_np)
-            print(f"[w{rank}][{done}] {fm} {key} -> {feats.shape} tiles={len(tiles)} encode={enc_s:.1f}s", flush=True)
+            print(
+                f"[w{rank}][{done}] {fm} {key} -> {feats.shape} patches={len(tiles)} encode={enc_s:.1f}s",
+                flush=True,
+            )
         done += 1
     print(f"[w{rank}] finished {done} slides on {device}", flush=True)
 
@@ -125,18 +111,22 @@ def main() -> None:
     ap.add_argument("--splits", default="splits/track_d.csv", type=Path)
     ap.add_argument("--fm", required=True, choices=[*FM_SPECS, "all"], help="one model, or 'all' (resident)")
     ap.add_argument("--out-root", required=True, type=Path)
-    ap.add_argument("--dataset", default="track_d")
+    ap.add_argument("--fov", choices=["10x", "20x"], default="10x", help="10x (256 um 2x2-stitched) or 20x")
+    ap.add_argument("--dataset", default=None, help="default: track_d_10x for 10x, track_d for 20x")
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--workers", type=int, default=1, help="parallel GPU workers (shard slides)")
     ap.add_argument("--limit", type=int, default=0, help="process first N pending slides (0 = all)")
     args = ap.parse_args()
 
+    dataset = args.dataset or ("track_d_10x" if args.fov == "10x" else "track_d")
     fm_list = list(FM_SPECS) if args.fm == "all" else [args.fm]
     patients = set(load_splits(args.splits)["patient_id"].to_list())
     index = pl.read_parquet(args.index).filter(pl.col("patient_id").is_in(list(patients)))
     for fm in fm_list:
-        (args.out_root / FM_SPECS[fm].elf_flag / args.dataset / "h5_files").mkdir(parents=True, exist_ok=True)
+        (args.out_root / FM_SPECS[fm].elf_flag / dataset / "h5_files").mkdir(
+            parents=True, exist_ok=True
+        )
 
     slides_id = None
     if args.source == "drive":
@@ -158,8 +148,9 @@ def main() -> None:
         for i, key in enumerate(keys):
             if not key:
                 continue
-            pending = [fm for fm in fm_list
-                       if not _h5_path(str(args.out_root), args.dataset, fm, key).exists()]
+            pending = [
+                fm for fm in fm_list if not _h5_path(str(args.out_root), dataset, fm, key).exists()
+            ]
             if not pending:
                 continue
             tasks.append((key, dirs[i] if i < len(dirs) else "", mpp, pending))
@@ -168,19 +159,34 @@ def main() -> None:
         if args.limit and len(tasks) >= args.limit:
             break
 
-    cfg = {"fm": args.fm, "device": args.device, "batch_size": args.batch_size,
-           "source": args.source, "data_root": str(args.data_root or ""),
-           "tiles_cache": str(args.tiles_cache or ""), "stage_dir": str(args.stage_dir),
-           "out_root": str(args.out_root), "dataset": args.dataset}
-    print(f"{args.fm}: {len(tasks)} pending slides, workers={args.workers}, batch={args.batch_size}", flush=True)
+    cfg = {
+        "fm": args.fm,
+        "device": args.device,
+        "batch_size": args.batch_size,
+        "source": args.source,
+        "data_root": str(args.data_root or ""),
+        "tiles_cache": str(args.tiles_cache or ""),
+        "stage_dir": str(args.stage_dir),
+        "out_root": str(args.out_root),
+        "dataset": dataset,
+        "fov": args.fov,
+    }
+    print(
+        f"{args.fm}: {len(tasks)} pending slides, fov={args.fov}, dataset={dataset}, "
+        f"workers={args.workers}, batch={args.batch_size}",
+        flush=True,
+    )
 
     if args.workers > 1:
         import multiprocessing as mp
 
         ctx = mp.get_context("spawn")
         shards = [tasks[r :: args.workers] for r in range(args.workers)]
-        procs = [ctx.Process(target=_run_shard, args=(r, shards[r], cfg, slides_id))
-                 for r in range(args.workers) if shards[r]]
+        procs = [
+            ctx.Process(target=_run_shard, args=(r, shards[r], cfg, slides_id))
+            for r in range(args.workers)
+            if shards[r]
+        ]
         for p in procs:
             p.start()
         for p in procs:
@@ -190,7 +196,7 @@ def main() -> None:
             raise SystemExit(f"{args.fm}: worker exit codes {bad}")
     else:
         _run_shard(0, tasks, cfg, slides_id)
-    print(f"extracted {len(tasks)} slides for {args.fm} -> {args.out_root}", flush=True)
+    print(f"extracted {len(tasks)} slides for {args.fm} ({args.fov}) -> {args.out_root}", flush=True)
 
 
 if __name__ == "__main__":
