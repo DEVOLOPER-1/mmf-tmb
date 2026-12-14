@@ -72,6 +72,12 @@ def main():
         for f in sorted(mr.iterdir()):
             if f.is_file() and upload(f, dst):
                 n += 1; print("uploaded model_results/" + f.name, flush=True)
+    clam = Path(os.environ.get("DTFD_CLAM_CACHE", "/tmp/dtfd_clam_cache"))
+    if clam.is_dir():
+        cdst = ensure_folder(repl, "clam_features")
+        for f in sorted(clam.glob("*.pt")):
+            if upload(f, cdst):
+                n += 1
     print(f"uploaded {n} new files", flush=True)
 
 if __name__ == "__main__":
