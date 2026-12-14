@@ -49,8 +49,13 @@ def test_elf_dir_to_npy_and_dim_guard(tmp_path):
     assert n == 2
     v = np.load(out / "uni" / "slideA.npy")
     assert v.shape == (1024,) and v.dtype == np.float32
+    # already-converted slides are skipped on re-run (resumable sub-batches)
+    assert elf_dir_to_npy(elf, "uni", out, expected_dim=1024) == 0
+    # the width guard still fires for a newly added slide
+    with h5py.File(elf / "slideC.h5", "w") as f:
+        f.create_dataset("features_dim", data=np.ones((1, 768), dtype=np.float32))
     with pytest.raises(ValueError):
-        elf_dir_to_npy(elf, "uni", out, expected_dim=768)
+        elf_dir_to_npy(elf, "uni", out, expected_dim=1024)
 
 
 def test_read_elf_requires_features_dim(tmp_path):

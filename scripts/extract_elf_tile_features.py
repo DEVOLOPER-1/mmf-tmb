@@ -28,6 +28,13 @@ def _h5_path(out_root: str, dataset: str, fm: str, key: str) -> Path:
     return Path(out_root) / FM_SPECS[fm].elf_flag / dataset / "h5_files" / f"{key}.h5"
 
 
+def _done_path(store_dir, out_root: str, dataset: str, fm: str, key: str) -> Path:
+    """A slide is done once its pooled npy exists (so patch h5 can be pruned after pooling)."""
+    if store_dir:
+        return Path(store_dir) / fm / f"{key}.npy"
+    return _h5_path(out_root, dataset, fm, key)
+
+
 def _collect_from_dir(slide_dir: Path, mpp: float, fov: str):
     if fov == "10x":
         tiles_by_xy = {
@@ -117,6 +124,9 @@ def main() -> None:
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--workers", type=int, default=1, help="parallel GPU workers (shard slides)")
     ap.add_argument("--limit", type=int, default=0, help="process first N pending slides (0 = all)")
+    ap.add_argument("--store-dir", default=None, type=Path,
+                    help="npy store; a slide counts as done once its pooled npy exists (lets the "
+                         "launcher prune patch h5 after each sub-batch without re-extracting)")
     args = ap.parse_args()
 
     dataset = args.dataset or ("track_d_10x" if args.fov == "10x" else "track_d")
@@ -149,7 +159,8 @@ def main() -> None:
             if not key:
                 continue
             pending = [
-                fm for fm in fm_list if not _h5_path(str(args.out_root), dataset, fm, key).exists()
+                fm for fm in fm_list
+                if not _done_path(args.store_dir, str(args.out_root), dataset, fm, key).exists()
             ]
             if not pending:
                 continue

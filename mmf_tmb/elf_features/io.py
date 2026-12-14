@@ -40,11 +40,14 @@ def elf_dir_to_npy(elf_dir: str | Path, fm_key: str, out_dir: str | Path, expect
     out_dir.mkdir(parents=True, exist_ok=True)
     n = 0
     for h5 in sorted(elf_dir.glob("*.h5")):
+        dest = out_dir / f"{h5.stem}.npy"
+        if dest.exists():
+            continue
         v = read_elf_features_dim(h5)
         if v.size != expected_dim:
             raise ValueError(f"{h5}: expected {expected_dim} values, got {v.size}")
         if not np.isfinite(v).all():
             raise ValueError(f"{h5}: non-finite features_dim")
-        np.save(out_dir / f"{h5.stem}.npy", v)
+        np.save(dest, v)
         n += 1
     return n
