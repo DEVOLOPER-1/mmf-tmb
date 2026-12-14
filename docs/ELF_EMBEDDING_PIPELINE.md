@@ -1,0 +1,180 @@
+# ELF slide-embedding pipeline (Track D, 10x)
+
+This folder (`slide_npy`) holds the per-slide pooled embeddings produced by the ELF
+foundation-model extraction stage of the TMB-regression benchmark. This document explains how
+the embeddings are produced, where the code lives, the exact output formats and shapes, and what
+happens next.
+
+## 1. What is being computed
+
+The proposed regressor is a shallow MLP that predicts `log10(TMB + 1e-3)` from one vector per
+patient. That vector is built from five pathology foundation models (FMs). Each FM encodes a
+slide's tiles into per-tile features; ELF's slide encoder then pools those tiles into a single
+slide vector; the five slide vectors are concatenated (6,144-d) and mean-pooled across a
+patient's slides. An optional 20-d HoVer-Net nuclear-morphology block can be appended (6,164-d).
+
+The unit of work is a slide. Track D has 2,003 slides across 1,664 patients (1,285 TCGA
+development + 141 validation + 577 CPTAC slides from 238 external-test patients).
+
+## 2. Pipeline stages
+
+The launcher `scripts/run_embed_elf.sbatch` runs these stages on one GPU node (gpu1), in
+resumable sub-batches of `SUB=20` slides:
+
+1. **Stage tiles.** `scripts/stage_elf_tiles.py` downloads each slide's `tiles.tar` from the
+   source Drive folder into a node-local cache (`/tmp/elf_tiles`). Resumable; 8 I/O workers
+   (`STAGE_WORKERS`), independent of the single-GPU extraction.
+2. **Extract tile features.** `scripts/extract_elf_tile_features.py --fm all` keeps all five FM
+   encoders resident on the GPU (~7 GB fp16 total) and encodes every tile of a slide through each
+   model, reading the tiles once. Writes one patch-feature h5 per slide per FM.
+3. **ELF slide pooling.** ELF's `inference/extract_multiple_model_slide_embedding.py` (outside
+   this repo, see §6) loads `elf_slide_encoder.pth` and pools each slide's patch features into one
+   slide vector. Writes one slide h5 per slide per FM.
+4. **Convert.** `scripts/elf_h5_to_npy.py` reads the ELF slide h5 (`features_dim`) and writes the
+   per-slide `.npy` you see in this folder. Skips slides already converted.
+5. **Upload + prune.** `scripts/upload_elf_embeddings.py` pushes the new `.npy` to this Drive
+   folder (size-dedup, resumable). The patch h5 and slide h5 are then pruned from node-local disk;
+   the `.npy` store is the durable output.
+
+Steps 2–5 repeat per sub-batch, so this folder fills every ~15 minutes rather than only at the end
+of a chunk. A slide counts as done once its pooled `.npy` exists, which is what makes pruning safe
+and the run resumable across jobs.
+
+## 3. Modules to look for in the repo
+
+| Path | Role |
+| --- | --- |
+| `mmf_tmb/elf_features/specs.py` | FM registry: HF repo, loader, input size, patch/slide widths, normalization. |
+| `mmf_tmb/elf_features/encoders.py` | `load_encoder(fm)` — timm / TRIDENT loaders, fp16, eval transforms. |
+| `mmf_tmb/elf_features/tiles.py` | Tile collection from `tiles.tar`, 10x 2x2 stitching, per-FM transforms. |
+| `mmf_tmb/elf_features/io.py` | `write_patch_h5`, `read_elf_features_dim`, `elf_dir_to_npy` (h5 → npy). |
+| `mmf_tmb/elf_features/drive.py` | Drive download helpers for staging. |
+| `scripts/stage_elf_tiles.py` | Resumable parallel tile staging. |
+| `scripts/extract_elf_tile_features.py` | Tile encoding, `--fm all` resident mode, `--store-dir` skip logic. |
+| `scripts/elf_h5_to_npy.py` | ELF slide h5 → per-slide `.npy`. |
+| `scripts/embed_elf.py` | Assemble per-slide vectors into the patient-level parquet. |
+| `scripts/upload_elf_embeddings.py` | Upload per-slide `.npy` to this Drive folder. |
+| `scripts/upload_proposed.py` | Upload the patient parquet + benchmark run artifacts. |
+| `scripts/run_embed_elf.sbatch` | The Slurm launcher orchestrating the sub-batch loop. |
+| `scripts/elf_dashboard.py` | Live progress page (pooled npy headline, in-flight h5). |
+| `mmf_tmb/proposed/data.py` | `BACKBONES` widths, log-TMB target, joins embeddings to the Track D split. |
+| `mmf_tmb/proposed/pipeline.py` | The MLP head + per-fold training/evaluation. |
+| `mmf_tmb/nic/` | Nature-inspired optimizers (GWO, GSK, ACO, GA, WOA, PSO, random search). |
+| `manifests/dataset_index.parquet` | Patient → slide-key mapping used for assembly. |
+| `splits/track_d.csv` | The frozen Track D split (development / validation / external_test). |
+
+## 4. Output formats and shapes
+
+### 4.1 Patch features (intermediate, node-local, pruned)
+
+Path: `/tmp/elf_patch/<elf_flag>/track_d_10x/h5_files/<slide_key>.h5`. HDF5 datasets:
+
+- `features`: float32 `[N_tiles, patch_dim]` — one row per tile.
+- `coords`: int64 `[N_tiles, 2]` — tile coordinates.
+
+`patch_dim` per FM: uni 1024, conch 768, gigapath 1536, virchow2 **2560**, h0 1536. Virchow2 is
+written at its raw 2560 width (class token concatenated with the mean of the register tokens);
+ELF reduces it to 1280 internally.
+
+### 4.2 ELF slide output (intermediate, node-local, pruned)
+
+Path: `/tmp/elf_slide/<elf_flag>_elf/<slide_key>.h5`. HDF5 dataset `features_dim`: float32
+`[1, slide_dim]` — the pooled slide vector. ELF also returns attention weights over tiles.
+
+### 4.3 Per-slide npy (this Drive folder, durable)
+
+Path: `slide_npy/<fm>/<slide_key>.npy`. A single float32 vector of shape `(slide_dim,)`:
+
+| FM (`<fm>`) | ELF flag (`<elf_flag>`) | slide_dim |
+| --- | --- | --- |
+| uni | uni | 1024 |
+| conch | conch_v1_5 | 768 |
+| gigapath | gigapath | 1536 |
+| virchow2 | virchow2 | 1280 |
+| h0 | h0 | 1536 |
+
+`<slide_key>` is the slide identifier from the manifest (e.g.
+`CPTAC-UCEC__C3L-00771__096888052320` or a TCGA barcode). One file per slide per FM; a slide is
+complete when all five exist.
+
+### 4.4 Patient-level parquet (final, produced at the end)
+
+`scripts/embed_elf.py` mean-pools a patient's slide vectors per FM, then concatenates the five
+blocks in `BACKBONES` order (uni, conch, gigapath, virchow2, h0):
+
+- Shape: one row per patient, `patient_id` + 6,144 feature columns named `<fm>_<i>`
+  (`uni_0 … uni_1023`, `conch_0 … conch_767`, `gigapath_0 …`, `virchow2_0 … virchow2_1279`,
+  `h0_0 … h0_1535`).
+- 1024 + 768 + 1536 + 1280 + 1536 = **6,144**. With HoVer-Net appended: 6,164 (`hv_*` columns).
+- Fails closed if any labelled Track D patient lacks any backbone.
+- Written to `work/elf/elf_patient_embeddings_10x.parquet` and uploaded by `upload_proposed.py`.
+
+The model target is `y = log10(TMB + 1e-3)`; the inverse is `max(0, 10**y - 1e-3)`. The fixed
+clinical TMB-high cutoff is 10 mut/Mb (never tuned).
+
+## 5. The five backbones
+
+| FM | HF repo | Loader | Input px | patch_dim | slide_dim | Normalization |
+| --- | --- | --- | --- | --- | --- | --- |
+| uni | MahmoodLab/UNI | timm | 224 | 1024 | 1024 | ImageNet |
+| conch | MahmoodLab/conchv1_5 | TRIDENT `conch_v15` | 448 | 768 | 768 | ImageNet |
+| gigapath | prov-gigapath/prov-gigapath | timm | 256→224 | 1536 | 1536 | ImageNet |
+| virchow2 | paige-ai/Virchow2 | timm | 224 | 2560 | 1280 | ImageNet |
+| h0 | bioptimus/H-optimus-0 | timm | 224 | 1536 | 1536 | H0 mean/std |
+
+All five are gated HF repos; access is granted for the cluster account. CONCH v1.5 uses TRIDENT's
+author-recommended encoder (ViT-L/16 at 448 px with an attentional pooler) and requires the
+encoder's own `eval_transforms`; it runs under fp16 autocast. The loaders and transforms are
+centralized in `encoders.py` / `specs.py` so the extraction matches each model's published recipe.
+
+## 6. How the features get into ELF
+
+ELF (`lilab-stanford/ELF`) is GPL-3.0; this repo is MIT. To keep the licenses separate, no ELF
+code is copied into the repo. ELF lives at `~/ELF` on the cluster and is invoked as an external
+step:
+
+1. The repo extracts tile features with the HF encoders and writes patch h5 with a `features`
+   dataset `[N_tiles, patch_dim]` — exactly the input ELF expects.
+2. ELF's `extract_multiple_model_slide_embedding.py` reads those h5, runs
+   `preprocess_patch_features` (which performs the virchow2 2560→1280 reduction), and feeds the
+   tile set to the slide encoder (`elf_slide_encoder.pth`).
+3. The slide encoder is an attention pooling model: `model(x[1,N,C], lens)` returns
+   `features_dim [1, slide_dim]` (the pooled slide vector), a 768-d projection, and attention
+   weights over the tiles. Only `features_dim` is kept.
+4. The repo converts `features_dim` to the per-slide `.npy` here.
+
+So the handoff is the patch-feature h5: the repo produces them, ELF pools them, the repo consumes
+the pooled result. The only ELF artifact used is the pretrained slide-encoder checkpoint.
+
+## 7. Field of view (10x)
+
+The Track A tiles are 256×256 at 0.5 µm/px (20x). The default `FOV=10x` stitches 2×2 of these tiles
+into a 256 µm field, downsampled to 256×256 at 1.0 µm/px (dataset `track_d_10x`). This matches the
+field of view ELF's slide encoder was pretrained on and cuts single-GPU compute roughly 4× versus
+encoding raw 20x tiles (`FOV=20x`, dataset `track_d`). The stitching lives in `tiles.py`.
+
+## 8. Next steps
+
+1. **Finish extraction.** The chunk chain (14 × 140-slide chunks + a final `LIMIT=0` mop-up)
+   encodes all 2,003 slides. The mop-up also runs the assembly.
+2. **Assemble the patient parquet.** `embed_elf.py` mean-pools slides to patients (6,144-d) and
+   fails closed on any missing patient/backbone. `upload_proposed.py` uploads it.
+3. **Run the NIC benchmark.** `mmf_tmb/proposed/pipeline.py` trains the MLP head under the frozen
+   Track D protocol: fit every data-dependent transform on training folds only, early-stop on the
+   141 validation patients, score the 238 CPTAC patients once. Nature-inspired feature selection /
+   hyperparameter search (`mmf_tmb/nic/`: GWO and GSK headline; ACO, GA, WOA, PSO secondary) runs
+   at an equal fitness budget (600 calls) against a matched random-search control and a
+   filter baseline (top-1,024 features by |Spearman|). Fitness is
+   `MAE − 0.3·Spearman + 0.05·(selected/available)`.
+4. **Score and report.** All metrics go through `mmf_tmb/evaluation.py` (patient-level, bootstrap
+   CIs). Results and comparison tables upload to `phase_2/Proposed_ELF_NIC_TrackD`.
+
+## 9. Current run layout
+
+- Compute: gpu1, one A100 MIG `1g.20gb` slice per job (account cap), QOS allows one running job.
+- Node-local stores on gpu1 `/tmp`: `elf_tiles` (staged tiles), `elf_patch` (transient patch h5),
+  `elf_slide` (transient slide h5), `elf_store` (durable per-slide npy, mirrored here).
+- Drive: `phase_2/Proposed_ELF_NIC_TrackD/embeddings/slide_npy/<fm>/` (this folder) for per-slide
+  vectors; the patient parquet and benchmark artifacts land in `Proposed_ELF_NIC_TrackD` at the end.
+- Progress: `scripts/elf_dashboard.py` over a Cloudflare tunnel; the headline counts cumulative
+  pooled npy (min across the five FMs), with patch h5 shown separately as in-flight.
