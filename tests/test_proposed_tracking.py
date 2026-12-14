@@ -15,14 +15,14 @@ def test_tracking_noop_when_disabled(monkeypatch):
 
 
 def test_run_arm_starts_one_run_per_fold_plus_final(monkeypatch):
-    calls = {"start": [], "finish": 0, "log": 0}
+    calls = {"start": [], "finish": 0, "keys": set()}
     monkeypatch.setattr(tracking, "available", lambda: True)
     monkeypatch.setattr(
         tracking, "start",
         lambda model, fold=None, config=None, project=None: calls["start"].append((model, fold)),
     )
     monkeypatch.setattr(
-        tracking, "log", lambda metrics, step=None: calls.__setitem__("log", calls["log"] + 1)
+        tracking, "log", lambda metrics, step=None: calls["keys"].update(metrics.keys())
     )
     monkeypatch.setattr(
         tracking, "finish", lambda: calls.__setitem__("finish", calls["finish"] + 1)
@@ -33,4 +33,5 @@ def test_run_arm_starts_one_run_per_fold_plus_final(monkeypatch):
     assert models.count("proposed_elf_nic-fs_gwo") == 5  # one per development fold
     assert "proposed_elf_nic-fs_gwo-final" in models
     assert calls["finish"] == 6
-    assert calls["log"] > 0
+    assert "inner_best_fitness" in calls["keys"]
+    assert "train_loss" in calls["keys"] and "val_loss" in calls["keys"]

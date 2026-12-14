@@ -12,7 +12,7 @@ sync:
 	uv sync --extra dicom --extra drive --extra dev --extra proposed --extra elf
 
 check:
-	@ruff check mmf_tmb/nic mmf_tmb/proposed mmf_tmb/elf_features scripts/embed_elf.py scripts/extract_elf_tile_features.py scripts/elf_h5_to_npy.py scripts/upload_proposed.py tests/test_nic_optimizers.py tests/test_proposed_*.py tests/test_elf_features.py
+	@ruff check mmf_tmb/nic mmf_tmb/proposed mmf_tmb/elf_features scripts/embed_elf.py scripts/extract_elf_tile_features.py scripts/elf_h5_to_npy.py scripts/upload_proposed.py scripts/assemble_hovernet.py tests/test_nic_optimizers.py tests/test_proposed_*.py tests/test_elf_features.py tests/test_embed_elf.py
 	@for f in notebooks/*.py notebooks/benchmarking/Proposed_ELF_NIC/*.py; do \
 		python3 -m py_compile "$$f" || exit 1; \
 		marimo check "$$f" || exit 1; \

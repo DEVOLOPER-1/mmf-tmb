@@ -1,6 +1,6 @@
 import numpy as np
 
-from mmf_tmb.proposed.fitness import prefilter
+from mmf_tmb.proposed.fitness import column_spearman, prefilter, within_cohort_spearman
 from mmf_tmb.proposed.normalize import BlockNormalizer
 from mmf_tmb.proposed.pipeline import ARMS, RunConfig, run_arm
 from tests.synthetic import make_dataset
@@ -55,3 +55,56 @@ def test_fold_membership_follows_the_split_file():
         got = set(out.filter(out["source"] == f"fold_{k}")["patient_id"].to_list())
         want = set(data.patient_ids[data.rows(fold=k)].tolist())
         assert got == want
+
+
+def test_validation_rows_never_change_cv_fold_predictions():
+    """The 141 validation patients must remain untouched during 5-fold outer CV."""
+    clean, poisoned = make_dataset(), make_dataset()
+    val_idx = poisoned.rows(role="validation")
+    poisoned.X[val_idx] = 1e6
+    poisoned.tmb[val_idx] = 999.0
+    a = run_arm(ARMS["fs_gwo"], clean, CFG).preds
+    b = run_arm(ARMS["fs_gwo"], poisoned, CFG).preds
+    fold_a = a.filter(a["source"].str.starts_with("fold_")).sort("patient_id")
+    fold_b = b.filter(b["source"].str.starts_with("fold_")).sort("patient_id")
+    assert fold_a["y_score"].to_list() == fold_b["y_score"].to_list()
+
+
+def test_block_normalizer_hovernet_yeojohnson_and_constant_col_fallback():
+    rng = np.random.default_rng(7)
+    x = np.hstack([rng.normal(size=(60, 12)), np.exp(rng.normal(size=(60, 20)))])
+    x[:, 12] = 0.0  # constant HoVer-Net column
+    blocks = [slice(0, 12), slice(12, 32)]
+    names = ["uni", "hovernet"]
+    norm = BlockNormalizer(blocks, block_names=names, alpha_hover=2.0).fit(x)
+    z = norm.transform(x)
+    assert np.isfinite(z).all()
+    assert np.allclose(z[:, 12], 0.0)
+    # Scaling of chosen columns after full-block transform is identical regardless of subset size.
+    chosen = np.array([0, 5, 13, 19])
+    assert np.array_equal(z[:, chosen], norm.transform(x)[:, chosen])
+
+
+def test_prefilter_exempts_small_hovernet_block():
+    rng = np.random.default_rng(3)
+    x = rng.normal(size=(80, 120)).astype(np.float32)
+    y = rng.normal(size=80)
+    blocks = [slice(0, 100), slice(100, 120)]
+    cols = prefilter(x, y, blocks, k=30)
+    # All 20 HoVer-Net columns [100..119] must survive pre-filtering.
+    assert set(range(100, 120)).issubset(set(cols.tolist()))
+
+
+def test_within_cohort_spearman_rejects_pure_organ_shortcut():
+    rng = np.random.default_rng(11)
+    n = 120
+    cohort = np.array(["TCGA-UCEC"] * 60 + ["TCGA-OV"] * 60)
+    organ_col = np.where(cohort == "TCGA-UCEC", 1.0, 0.0)
+    signal_col = rng.normal(size=n)
+    y = 2.0 * organ_col + 0.8 * signal_col + 0.1 * rng.normal(size=n)
+    x = np.column_stack([organ_col, signal_col])
+    naive = column_spearman(x, y)
+    within = within_cohort_spearman(x, y, cohort)
+    assert naive[0] > 0.5  # organ indicator looks strong globally
+    assert within[0] < 1e-6  # zero within-organ correlation
+    assert within[1] > 0.7  # true TMB signal preserved

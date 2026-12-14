@@ -1,14 +1,18 @@
 """Run one benchmark arm under Track D.
 
 For each outer development fold: fit the pre-filter and normaliser on the fold's training rows,
-search (if the arm has a search) with inner-CV fitness, train the head, early-stop on the
-validation role, predict the held-out fold. Then repeat once on all development patients and
-predict the external cohort. CPTAC rows are never passed to any fitness call.
+search (if the arm has a search) with cohort-stratified inner-CV fitness, train the head using an
+internal 85/15 early-stopping split (leaving `role == "validation"` untouched during 5-fold CV),
+and predict the held-out fold. Then repeat once on all development patients, early-stopping on the
+141 `validation` patients, and predict the external cohort once. CPTAC rows never enter fitting,
+pre-filtering, normalisation, or search.
 """
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import polars as pl
@@ -19,11 +23,19 @@ from mmf_tmb.proposed.data import Dataset, from_log
 from mmf_tmb.proposed.fitness import (
     InnerCV,
     block_heuristic,
-    column_spearman,
     make_inner_folds,
     prefilter,
+    within_cohort_spearman,
 )
-from mmf_tmb.proposed.head import DEFAULT_HEAD, PHI_DIM, HeadConfig, decode, fit_predict
+from mmf_tmb.proposed.head import (
+    DEFAULT_HEAD,
+    HeadConfig,
+    decode,
+    encode,
+    fit_predict,
+    fit_predict_transfer,
+    phi_dim,
+)
 from mmf_tmb.proposed.normalize import BlockNormalizer
 
 
@@ -32,18 +44,22 @@ class Arm:
     name: str
     prefilter: bool = True  # restrict to the top-k columns first
     mask_search: str | None = None  # registry name of a binary optimiser, or "random"
-    head_search: str | None = None  # "pso" or "random"
+    head_search: str | None = None  # registry name of a continuous optimiser, or "random"
     bilevel: bool = False  # mask_search and PSO alternating
+    transfer: bool = False  # organ-centered warm-start + L2-SP onto TCGA-UCEC
+    only_block: str | None = None  # restrict to a single named block (e.g. "hovernet")
 
 
 ARMS: dict[str, Arm] = {
     "vanilla": Arm("vanilla", prefilter=False),
     "filter": Arm("filter"),
+    "transfer_l2sp": Arm("transfer_l2sp", prefilter=False, transfer=True),
     **{f"fs_{n}": Arm(f"fs_{n}", mask_search=n) for n in ("gwo", "gsk", "aco", "ga", "woa")},
-    "hp_pso": Arm("hp_pso", head_search="pso"),
-    "bilevel_gwo": Arm("bilevel_gwo", mask_search="gwo", bilevel=True),
     "control_fs_random": Arm("control_fs_random", mask_search="random"),
+    **{f"hp_{n}": Arm(f"hp_{n}", head_search=n) for n in ("pso", "gwo", "gsk")},
     "control_hp_random": Arm("control_hp_random", head_search="random"),
+    **{f"bilevel_{n}": Arm(f"bilevel_{n}", mask_search=n, bilevel=True) for n in ("gwo", "gsk", "aco")},
+    "hovernet_only": Arm("hovernet_only", prefilter=False, only_block="hovernet"),
 }
 
 
@@ -70,68 +86,197 @@ class FitReport:
 
 
 @dataclass
+class ShapBundle:
+    fold: str
+    model: Any
+    x_background: np.ndarray
+    x_eval: np.ndarray
+    selected: np.ndarray
+
+
+@dataclass
 class ArmOutput:
     preds: pl.DataFrame
     reports: dict[str, FitReport] = field(default_factory=dict)
+    shap_bundles: list[ShapBundle] = field(default_factory=list)
 
 
-def _search(arm: Arm, x: np.ndarray, data: Dataset, y_log, tmb_high, cols, cfg: RunConfig, seed):
-    """Return (mask over `cols`, head config, evals, history) for the training rows in x."""
-    sub = x[:, cols]
-    blocks = _sub_blocks(data.blocks, cols)
+def _sub_blocks(
+    blocks: list[slice], block_names: list[str], cols: np.ndarray
+) -> tuple[list[slice], list[str]]:
+    """Blocks re-expressed over the selected columns (cols is sorted)."""
+    out_blocks, out_names = [], []
+    for b, name in zip(blocks, block_names, strict=True):
+        lo, hi = int(np.searchsorted(cols, b.start)), int(np.searchsorted(cols, b.stop))
+        if hi > lo:
+            out_blocks.append(slice(lo, hi))
+            out_names.append(name)
+    return out_blocks, out_names
+
+
+def _search(
+    arm: Arm,
+    x_full: np.ndarray,
+    data: Dataset,
+    y_log: np.ndarray,
+    tmb_high: np.ndarray,
+    cohort: np.ndarray,
+    cols: np.ndarray,
+    cfg: RunConfig,
+    seed: int,
+):
+    """Return (mask over `cols`, head config, evals, history) for the training rows in x_full."""
     if arm.mask_search is None and arm.head_search is None:
         return np.ones(len(cols), dtype=bool), DEFAULT_HEAD, 0, []
-    folds = make_inner_folds(sub, y_log, tmb_high, blocks, cfg.inner_k, seed)
-    cv = InnerCV(folds, cfg.lam, cfg.search_epochs, seed)
-    mask, head = np.ones(len(cols), dtype=bool), DEFAULT_HEAD
+
+    sub_blocks, sub_names = _sub_blocks(data.blocks, data.block_names, cols)
+    has_hv = "hovernet" in sub_names
+    hv_slice = sub_blocks[sub_names.index("hovernet")] if has_hv else None
+
+    folds = make_inner_folds(
+        x_full,
+        y_log,
+        tmb_high,
+        data.blocks,
+        cfg.inner_k,
+        seed,
+        cohort=cohort,
+        block_names=data.block_names,
+        cols=cols,
+    )
+    cv = InnerCV(
+        folds,
+        cfg.lam,
+        cfg.search_epochs,
+        seed,
+        has_hovernet=has_hv,
+        hovernet_slice=hv_slice,
+    )
+    pdim = phi_dim(has_hv)
+    phi0 = encode(DEFAULT_HEAD, has_hovernet=has_hv)
+
+    def _aco_params() -> dict:
+        if arm.mask_search != "aco":
+            return {}
+        sub = x_full[:, cols]
+        return {"heuristic": block_heuristic(within_cohort_spearman(sub, y_log, cohort), sub_blocks)}
+
     if arm.bilevel:
+        assert arm.mask_search is not None
         res = run_bilevel(
-            lambda m, p: cv.score(m, decode(p)), len(cols), PHI_DIM, cfg.budget,
-            arm.mask_search, cycles=cfg.cycles, seed=seed,
-        )  # fmt: skip
-        return res.mask, decode(res.phi), res.n_evals, [s.best_fitness for s in res.stages]
+            cv.joint_fitness(),
+            len(cols),
+            pdim,
+            cfg.budget,
+            arm.mask_search,
+            cycles=cfg.cycles,
+            seed=seed,
+            mask0=None,
+            phi0=phi0,
+            binary_params=_aco_params(),
+        )
+        return res.mask, decode(res.phi, has_hovernet=has_hv), res.n_evals, res.history
+
     if arm.mask_search is not None:
-        params = {}
-        if arm.mask_search == "aco":
-            params["heuristic"] = block_heuristic(column_spearman(sub, y_log), blocks)
-        opt = make(arm.mask_search, SearchSpace("binary", len(cols)), cfg.budget, seed, **params)
+        opt = make(arm.mask_search, SearchSpace("binary", len(cols)), cfg.budget, seed, **_aco_params())
         res = opt.run(cv.mask_fitness())
-        return res.best_x.astype(bool), head, res.n_evals, res.history
-    opt = make(arm.head_search, SearchSpace("continuous", PHI_DIM), cfg.budget, seed)
-    res = opt.run(cv.hyper_fitness(mask))
-    return mask, decode(res.best_x), res.n_evals, res.history
+        return res.best_x.astype(bool), DEFAULT_HEAD, res.n_evals, res.history
+
+    assert arm.head_search is not None
+    mask = np.ones(len(cols), dtype=bool)
+    opt = make(arm.head_search, SearchSpace("continuous", pdim), cfg.budget, seed)
+    res = opt.run(cv.hyper_fitness(mask), x0=phi0)
+    return mask, decode(res.best_x, has_hovernet=has_hv), res.n_evals, res.history
 
 
-def _sub_blocks(blocks: list[slice], cols: np.ndarray) -> list[slice]:
-    """Blocks re-expressed over the selected columns (cols is sorted)."""
-    out = []
-    for b in blocks:
-        lo, hi = np.searchsorted(cols, b.start), np.searchsorted(cols, b.stop)
-        if hi > lo:
-            out.append(slice(int(lo), int(hi)))
-    return out
-
-
-def fit_and_predict(arm: Arm, data: Dataset, train: np.ndarray, targets: dict[str, np.ndarray],
-                    cfg: RunConfig, seed: int) -> tuple[dict[str, np.ndarray], FitReport]:  # fmt: skip
+def fit_and_predict(
+    arm: Arm,
+    data: Dataset,
+    train: np.ndarray,
+    targets: dict[str, np.ndarray],
+    cfg: RunConfig,
+    seed: int,
+    *,
+    use_validation_role: bool = False,
+    on_epoch: Callable[[int, float, float], None] | None = None,
+    collect_shap: bool = False,
+) -> tuple[dict[str, np.ndarray], FitReport, ShapBundle | None]:
     """Fit on `train` rows; return predicted TMB (mut/Mb) for each named target row set."""
     t0 = time.time()
-    x_tr, y_tr, high_tr = data.X[train], data.y_log[train], data.tmb_high[train]
-    all_cols = np.arange(data.X.shape[1])
-    cols = prefilter(x_tr, y_tr, data.blocks, cfg.prefilter_k) if arm.prefilter else all_cols
-    mask, head, evals, history = _search(arm, x_tr, data, y_tr, high_tr, cols, cfg, seed)
+    x_tr = data.X[train]
+    y_tr = data.y_log[train]
+    high_tr = data.tmb_high[train]
+    cohort_tr = data.cohort[train]
+
+    if arm.only_block is not None:
+        if arm.only_block not in data.block_names:
+            raise ValueError(f"arm '{arm.name}' requires block '{arm.only_block}', have {data.block_names}")
+        b_slice = data.blocks[data.block_names.index(arm.only_block)]
+        cols = np.arange(b_slice.start, b_slice.stop)
+    elif arm.prefilter:
+        cols = prefilter(x_tr, y_tr, data.blocks, cfg.prefilter_k, cohort=cohort_tr)
+    else:
+        cols = np.arange(data.X.shape[1])
+
+    mask, head, evals, history = _search(arm, x_tr, data, y_tr, high_tr, cohort_tr, cols, cfg, seed)
     chosen = cols[mask]
-    blocks = _sub_blocks(data.blocks, chosen)
-    norm = BlockNormalizer(blocks).fit(x_tr[:, chosen])
-    val = data.rows(role="validation")
-    outs = fit_predict(
-        norm.transform(x_tr[:, chosen]), y_tr,
-        [norm.transform(data.X[idx][:, chosen]) for idx in targets.values()],
-        head, val=(norm.transform(data.X[val][:, chosen]), data.y_log[val]),
-        max_epochs=cfg.final_epochs, seed=seed,
-    )  # fmt: skip
+
+    # Fit normaliser on full blocks before slicing `chosen` so scaling matches InnerCV exactly.
+    norm = BlockNormalizer(
+        data.blocks, block_names=data.block_names, alpha_hover=head.alpha_hover
+    ).fit(x_tr)
+    z_tr = norm.transform(x_tr)[:, chosen]
+    z_targets = [norm.transform(data.X[idx])[:, chosen] for idx in targets.values()]
+
+    val_arg = None
+    if use_validation_role:
+        val_idx = data.rows(role="validation")
+        if len(val_idx) > 0:
+            val_arg = (norm.transform(data.X[val_idx])[:, chosen], data.y_log[val_idx])
+
+    if arm.transfer:
+        fit_out = fit_predict_transfer(
+            z_tr,
+            y_tr,
+            cohort_tr,
+            z_targets,
+            head,
+            val=val_arg,
+            max_epochs=cfg.final_epochs,
+            seed=seed,
+            on_epoch=on_epoch,
+            return_model=collect_shap,
+        )
+    else:
+        fit_out = fit_predict(
+            z_tr,
+            y_tr,
+            z_targets,
+            head,
+            val=val_arg,
+            max_epochs=cfg.final_epochs,
+            seed=seed,
+            on_epoch=on_epoch,
+            return_model=collect_shap,
+        )
+
+    if collect_shap:
+        outs, model = fit_out
+        first_target = z_targets[0] if z_targets else z_tr[:0]
+        bundle: ShapBundle | None = ShapBundle(
+            fold="",
+            model=model,
+            x_background=z_tr,
+            x_eval=first_target,
+            selected=chosen.copy(),
+        )
+    else:
+        outs = fit_out
+        bundle = None
+
     preds = {name: from_log(o) for name, o in zip(targets, outs, strict=True)}
-    return preds, FitReport(len(chosen), head, evals, history, chosen, time.time() - t0)
+    report = FitReport(len(chosen), head, evals, history, chosen, time.time() - t0)
+    return preds, report, bundle
 
 
 def _log_fit(rep: FitReport, metrics: dict) -> None:
@@ -140,50 +285,123 @@ def _log_fit(rep: FitReport, metrics: dict) -> None:
 
     for i, h in enumerate(rep.history, 1):
         tracking.log({"inner_best_fitness": h}, step=i)
-    tracking.log({"n_selected": rep.n_selected, "search_evals": rep.search_evals,
-                  "seconds": round(rep.seconds, 1), **metrics})
+    tracking.log(
+        {
+            "n_selected": rep.n_selected,
+            "search_evals": rep.search_evals,
+            "seconds": round(rep.seconds, 1),
+            **metrics,
+        }
+    )
 
 
-def run_arm(arm: Arm, data: Dataset, cfg: RunConfig = RunConfig(),
-            track_meta: dict | None = None) -> ArmOutput:
+def _epoch_logger(live: bool) -> Callable[[int, float, float], None] | None:
+    if not live:
+        return None
+    from mmf_tmb import tracking
+
+    def _cb(epoch: int, train_loss: float, val_loss: float) -> None:
+        tracking.log({"train_loss": train_loss, "val_loss": val_loss}, step=epoch)
+
+    return _cb
+
+
+def run_arm(
+    arm: Arm,
+    data: Dataset,
+    cfg: RunConfig = RunConfig(),
+    track_meta: dict | None = None,
+    *,
+    collect_shap: bool = False,
+) -> ArmOutput:
     from mmf_tmb import tracking
     from mmf_tmb.evaluation import regression_metrics
 
     live = tracking.available()
-    meta = {"budget": cfg.budget, "prefilter_k": cfg.prefilter_k, "inner_k": cfg.inner_k,
-            "search_epochs": cfg.search_epochs, "final_epochs": cfg.final_epochs,
-            "lam": cfg.lam, "seed": cfg.seed, "cycles": cfg.cycles, **(track_meta or {})}
-    frames, reports = [], {}
+    meta = {
+        "budget": cfg.budget,
+        "prefilter_k": cfg.prefilter_k,
+        "inner_k": cfg.inner_k,
+        "search_epochs": cfg.search_epochs,
+        "final_epochs": cfg.final_epochs,
+        "lam": cfg.lam,
+        "seed": cfg.seed,
+        "cycles": cfg.cycles,
+        **(track_meta or {}),
+    }
+    frames: list[pl.DataFrame] = []
+    reports: dict[str, FitReport] = {}
+    bundles: list[ShapBundle] = []
+
     for k in sorted({int(f) for f in data.fold if f >= 0}):
-        train, test = data.rows(role="development", fold=k, exclude_fold=True), data.rows(fold=k)
+        train = data.rows(role="development", fold=k, exclude_fold=True)
+        test = data.rows(role="development", fold=k)
         if live:
             tracking.start(f"proposed_elf_nic-{arm.name}", fold=k, config=meta)
-        preds, rep = fit_and_predict(arm, data, train, {"test": test}, cfg, cfg.seed + k)
+        preds, rep, bundle = fit_and_predict(
+            arm,
+            data,
+            train,
+            {"test": test},
+            cfg,
+            cfg.seed + k,
+            use_validation_role=False,
+            on_epoch=_epoch_logger(live),
+            collect_shap=collect_shap,
+        )
         if live:
             _log_fit(rep, regression_metrics(data.tmb[test], preds["test"]))
             tracking.finish()
         frames.append(_frame(data, test, preds["test"], f"fold_{k}"))
         reports[f"fold_{k}"] = rep
+        if bundle is not None:
+            bundle.fold = f"fold_{k}"
+            bundles.append(bundle)
+
     dev = data.rows(role="development")
-    final_targets = {"validation": data.rows(role="validation"),
-                     "external_test": data.rows(role="external_test")}  # fmt: skip
+    val_idx = data.rows(role="validation")
+    ext_idx = data.rows(role="external_test")
+    final_targets = {}
+    if len(val_idx) > 0:
+        final_targets["validation"] = val_idx
+    if len(ext_idx) > 0:
+        final_targets["external_test"] = ext_idx
+
     if live:
         tracking.start(f"proposed_elf_nic-{arm.name}-final", config=meta)
-    preds, rep = fit_and_predict(arm, data, dev, final_targets, cfg, cfg.seed + 99)
+    preds, rep, _ = fit_and_predict(
+        arm,
+        data,
+        dev,
+        final_targets,
+        cfg,
+        cfg.seed + 99,
+        use_validation_role=True,
+        on_epoch=_epoch_logger(live),
+        collect_shap=False,
+    )
     if live:
-        ext = final_targets["external_test"]
-        _log_fit(rep, regression_metrics(data.tmb[ext], preds["external_test"]))
+        if "external_test" in final_targets:
+            ext = final_targets["external_test"]
+            _log_fit(rep, regression_metrics(data.tmb[ext], preds["external_test"]))
+        elif "validation" in final_targets:
+            val = final_targets["validation"]
+            _log_fit(rep, regression_metrics(data.tmb[val], preds["validation"]))
+        else:
+            _log_fit(rep, {})
         tracking.finish()
     for name, idx in final_targets.items():
         frames.append(_frame(data, idx, preds[name], name))
     reports["final"] = rep
-    return ArmOutput(pl.concat(frames), reports)
+    return ArmOutput(pl.concat(frames), reports, bundles)
 
 
 def _frame(data: Dataset, idx: np.ndarray, score: np.ndarray, source: str) -> pl.DataFrame:
-    return pl.DataFrame({
-        "patient_id": data.patient_ids[idx].tolist(),
-        "y_true": data.tmb[idx],
-        "y_score": score,
-        "source": [source] * len(idx),
-    })  # fmt: skip
+    return pl.DataFrame(
+        {
+            "patient_id": data.patient_ids[idx].tolist(),
+            "y_true": data.tmb[idx],
+            "y_score": score,
+            "source": [source] * len(idx),
+        }
+    )

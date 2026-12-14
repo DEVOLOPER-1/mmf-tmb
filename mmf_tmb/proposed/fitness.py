@@ -11,8 +11,17 @@ import numpy as np
 from scipy.stats import rankdata
 from sklearn.model_selection import StratifiedKFold
 
-from mmf_tmb.proposed.head import DEFAULT_HEAD, HeadConfig, decode, fit_predict
+from mmf_tmb.proposed.head import (
+    DEFAULT_HEAD,
+    HeadConfig,
+    _internal_val_split,
+    decode,
+    fit_predict,
+    fit_predict_batched,
+)
 from mmf_tmb.proposed.normalize import BlockNormalizer
+
+SMALL_BLOCK_EXEMPT_WIDTH = 32  # HoVer-Net (20-d) is never truncated by proportional pre-filtering
 
 
 def spearman(a: np.ndarray, b: np.ndarray) -> float:
@@ -22,29 +31,75 @@ def spearman(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def column_spearman(x: np.ndarray, y: np.ndarray) -> np.ndarray:
-    """|Spearman| of every column of x with y, vectorised."""
-    rx = np.apply_along_axis(rankdata, 0, x)
-    ry = rankdata(y)
-    rx = rx - rx.mean(axis=0)
+    """|Spearman| of every column of x with y, fully vectorised via scipy rankdata(axis=0)."""
+    x64 = np.asarray(x, dtype=np.float64)
+    y64 = np.asarray(y, dtype=np.float64)
+    if len(y64) < 3:
+        return np.zeros(x64.shape[1], dtype=np.float64)
+    rx = rankdata(x64, axis=0)
+    ry = rankdata(y64)
+    rx = rx - rx.mean(axis=0, keepdims=True)
     ry = ry - ry.mean()
     denom = np.sqrt((rx**2).sum(axis=0) * (ry**2).sum())
-    denom[denom == 0] = np.inf
+    denom = np.where(denom == 0, np.inf, denom)
     return np.abs(rx.T @ ry) / denom
 
 
-def prefilter(x: np.ndarray, y: np.ndarray, blocks: list[slice], k: int) -> np.ndarray:
-    """Top-k columns by |Spearman| with y, with k split across blocks in proportion to width.
+def within_cohort_spearman(
+    x: np.ndarray, y: np.ndarray, cohort: np.ndarray | None = None
+) -> np.ndarray:
+    """Sample-weighted mean |Spearman| computed strictly within each cohort.
 
+    Prevents organ-identity features (high correlation across organs, zero correlation within any
+    organ) from dominating pre-filtering and ACO heuristics on multi-organ Track D.
+    """
+    if cohort is None:
+        return column_spearman(x, y)
+    cohorts = np.asarray(cohort, dtype=str)
+    unique = np.unique(cohorts)
+    if len(unique) <= 1:
+        return column_spearman(x, y)
+    num = np.zeros(x.shape[1], dtype=np.float64)
+    total_w = 0.0
+    for c in unique:
+        idx = np.flatnonzero(cohorts == c)
+        if len(idx) < 5:
+            continue
+        w = float(len(idx))
+        num += w * column_spearman(x[idx], y[idx])
+        total_w += w
+    if total_w == 0.0:
+        return column_spearman(x, y)
+    return num / total_w
+
+
+def prefilter(
+    x: np.ndarray,
+    y: np.ndarray,
+    blocks: list[slice],
+    k: int,
+    cohort: np.ndarray | None = None,
+) -> np.ndarray:
+    """Top-k columns by within-cohort |Spearman| with y, preserving small blocks (width <= 32).
+
+    Small blocks (e.g. HoVer-Net 20-d) are exempt from proportional truncation so all 20 nuclear
+    features enter NIC search. Remaining budget is split proportionally across wide blocks.
     Fit on training rows only. Returns sorted column indices into x.
     """
     d = x.shape[1]
     if k >= d:
         return np.arange(d)
-    score = column_spearman(x, y)
-    keep = []
-    for b in blocks:
+    score = within_cohort_spearman(x, y, cohort)
+    small = [b for b in blocks if (b.stop - b.start) <= SMALL_BLOCK_EXEMPT_WIDTH]
+    wide = [b for b in blocks if (b.stop - b.start) > SMALL_BLOCK_EXEMPT_WIDTH]
+    small_total = sum(b.stop - b.start for b in small)
+    wide_total = sum(b.stop - b.start for b in wide)
+    k_wide = max(len(wide), k - small_total) if wide else 0
+
+    keep = [np.arange(b.start, b.stop) for b in small]
+    for b in wide:
         width = b.stop - b.start
-        kb = max(1, int(round(k * width / d)))
+        kb = min(width, max(1, int(round(k_wide * width / max(1, wide_total)))))
         idx = np.arange(b.start, b.stop)
         keep.append(idx[np.argsort(-score[idx])[:kb]])
     return np.sort(np.concatenate(keep))
@@ -52,7 +107,7 @@ def prefilter(x: np.ndarray, y: np.ndarray, blocks: list[slice], k: int) -> np.n
 
 def block_heuristic(score: np.ndarray, blocks: list[slice]) -> np.ndarray:
     """Min-max |Spearman| inside each block, so no backbone dominates the ACO heuristic."""
-    eta = np.zeros_like(score)
+    eta = np.zeros_like(score, dtype=np.float64)
     for b in blocks:
         s = score[b]
         span = s.max() - s.min()
@@ -66,44 +121,218 @@ class InnerFold:
     y_train: np.ndarray
     x_valid: np.ndarray
     y_valid: np.ndarray
+    x_fit: np.ndarray | None = None
+    y_fit: np.ndarray | None = None
+    x_es: np.ndarray | None = None
+    y_es: np.ndarray | None = None
 
 
 def make_inner_folds(
-    x: np.ndarray, y_log: np.ndarray, tmb_high: np.ndarray, blocks: list[slice], k: int, seed: int
+    x: np.ndarray,
+    y_log: np.ndarray,
+    tmb_high: np.ndarray,
+    blocks: list[slice],
+    k: int,
+    seed: int,
+    *,
+    cohort: np.ndarray | None = None,
+    block_names: list[str] | None = None,
+    cols: np.ndarray | None = None,
 ) -> list[InnerFold]:
-    """Patient-level stratified folds; each is normalised with its own training rows."""
-    quintile = np.digitize(y_log, np.quantile(y_log, [0.2, 0.4, 0.6, 0.8]))
-    strata = tmb_high.astype(int) * 5 + quintile
+    """Patient-level stratified folds; each normalises full blocks on its own training rows.
+
+    When `cohort` has multiple organs, stratifies by `cohort x tmb_high` (falling back to
+    `tmb_high x quintile` on single-cohort runs). Pre-splits each inner training fold 85/15 for
+    leak-free early stopping inside `InnerCV`. If `cols` is given, `BlockNormalizer` is fit on
+    the full `x` before slicing `[:, cols]` so per-feature scaling is invariant to pre-filtering.
+    """
+    high_int = tmb_high.astype(int)
+    if cohort is not None and len(np.unique(cohort)) > 1:
+        _, c_ids = np.unique(cohort, return_inverse=True)
+        strata = c_ids * 2 + high_int
+    else:
+        quintile = np.digitize(y_log, np.quantile(y_log, [0.2, 0.4, 0.6, 0.8]))
+        strata = high_int * 5 + quintile
     counts = np.bincount(strata)
-    strata = np.where(counts[strata] < k, tmb_high.astype(int), strata)  # rare strata: class only
+    strata = np.where(counts[strata] < k, high_int, strata)
+    if np.bincount(strata).min() < k:
+        strata = np.zeros(len(y_log), dtype=int)
+
     folds = []
-    for tr, va in StratifiedKFold(k, shuffle=True, random_state=seed).split(x, strata):
-        norm = BlockNormalizer(blocks).fit(x[tr])
-        folds.append(InnerFold(norm.transform(x[tr]), y_log[tr], norm.transform(x[va]), y_log[va]))
+    for f_idx, (tr, va) in enumerate(StratifiedKFold(k, shuffle=True, random_state=seed).split(x, strata)):
+        norm = BlockNormalizer(blocks, block_names=block_names, alpha_hover=1.0).fit(x[tr])
+        z_tr = norm.transform(x[tr])
+        z_va = norm.transform(x[va])
+        if cols is not None:
+            z_tr = z_tr[:, cols]
+            z_va = z_va[:, cols]
+        fit_i, es_i = _internal_val_split(y_log[tr], seed + 17 * f_idx)
+        folds.append(
+            InnerFold(
+                x_train=z_tr,
+                y_train=y_log[tr],
+                x_valid=z_va,
+                y_valid=y_log[va],
+                x_fit=z_tr[fit_i],
+                y_fit=y_log[tr][fit_i],
+                x_es=z_tr[es_i],
+                y_es=y_log[tr][es_i],
+            )
+        )
     return folds
 
 
-class InnerCV:
-    """Scores a (mask, head config) pair by mean inner-fold MAE and Spearman in log space."""
+class _MaskFitnessObj:
+    def __init__(self, cv: InnerCV, cfg: HeadConfig):
+        self._cv = cv
+        self._cfg = cfg
 
-    def __init__(self, folds: list[InnerFold], lam: float, max_epochs: int, seed: int):
-        self.folds, self.lam, self.max_epochs, self.seed = folds, lam, max_epochs, seed
+    def __call__(self, mask: np.ndarray) -> float:
+        return self._cv.score(mask, self._cfg)
+
+    def batch(self, masks: np.ndarray) -> np.ndarray:
+        return self._cv.batch_masks(masks, self._cfg)
+
+
+class _HyperFitnessObj:
+    def __init__(self, cv: InnerCV, mask: np.ndarray):
+        self._cv = cv
+        self._mask = mask
+
+    def __call__(self, phi: np.ndarray) -> float:
+        return self._cv.score(self._mask, decode(phi, has_hovernet=self._cv.has_hovernet))
+
+    def batch(self, phis: np.ndarray) -> np.ndarray:
+        cfgs = [decode(p, has_hovernet=self._cv.has_hovernet) for p in phis]
+        return self._cv.batch_cfgs(self._mask, cfgs)
+
+
+class _JointFitnessObj:
+    def __init__(self, cv: InnerCV):
+        self._cv = cv
+
+    def __call__(self, mask: np.ndarray, phi: np.ndarray) -> float:
+        return self._cv.score(mask, decode(phi, has_hovernet=self._cv.has_hovernet))
+
+    def batch_mask(self, masks: np.ndarray, phi: np.ndarray) -> np.ndarray:
+        return self._cv.batch_masks(masks, decode(phi, has_hovernet=self._cv.has_hovernet))
+
+    def batch_hyper(self, mask: np.ndarray, phis: np.ndarray) -> np.ndarray:
+        cfgs = [decode(p, has_hovernet=self._cv.has_hovernet) for p in phis]
+        return self._cv.batch_cfgs(mask, cfgs)
+
+
+class InnerCV:
+    """Scores (mask, head config) pairs by mean inner-fold MAE and Spearman in log space.
+
+    Supports both single-candidate `score()` and GPU/CPU-batched population evaluation via
+    `fit_predict_batched`.
+    """
+
+    def __init__(
+        self,
+        folds: list[InnerFold],
+        lam: float,
+        max_epochs: int,
+        seed: int,
+        *,
+        has_hovernet: bool = False,
+        hovernet_slice: slice | None = None,
+    ):
+        self.folds = folds
+        self.lam = lam
+        self.max_epochs = max_epochs
+        self.seed = seed
+        self.has_hovernet = has_hovernet
+        self.hovernet_slice = hovernet_slice
         self.n_calls = 0
+
+        self._x_fit = [f.x_fit if f.x_fit is not None else f.x_train for f in folds]
+        self._y_fit = [f.y_fit if f.y_fit is not None else f.y_train for f in folds]
+        self._x_es = [f.x_es if f.x_es is not None else f.x_valid for f in folds]
+        self._y_es = [f.y_es if f.y_es is not None else f.y_valid for f in folds]
+        self._x_val = [f.x_valid for f in folds]
+
+    def _apply_alpha(self, x: np.ndarray, alpha: float) -> np.ndarray:
+        if self.hovernet_slice is None or abs(alpha - 1.0) < 1e-9:
+            return x
+        out = x.copy()
+        out[:, self.hovernet_slice] *= float(alpha)
+        return out
+
+    def _score_preds(self, fold_preds: list[np.ndarray], mask: np.ndarray) -> float:
+        maes, rhos = [], []
+        for pred, f in zip(fold_preds, self.folds, strict=True):
+            maes.append(float(np.mean(np.abs(pred - f.y_valid))))
+            rhos.append(spearman(pred, f.y_valid))
+        return float(np.mean(maes) - 0.3 * np.mean(rhos) + self.lam * float(np.mean(mask)))
 
     def score(self, mask: np.ndarray, cfg: HeadConfig = DEFAULT_HEAD) -> float:
         self.n_calls += 1
+        mask = np.asarray(mask, dtype=bool)
         maes, rhos = [], []
         for f in self.folds:
+            x_tr = self._apply_alpha(f.x_fit if f.x_fit is not None else f.x_train, cfg.alpha_hover)
+            y_tr = f.y_fit if f.y_fit is not None else f.y_train
+            x_es = self._apply_alpha(f.x_es, cfg.alpha_hover) if f.x_es is not None else None
+            val_arg = (x_es[:, mask], f.y_es) if (x_es is not None and f.y_es is not None) else None
+            x_va = self._apply_alpha(f.x_valid, cfg.alpha_hover)
             (pred,) = fit_predict(
-                f.x_train[:, mask], f.y_train, [f.x_valid[:, mask]], cfg,
-                max_epochs=self.max_epochs, seed=self.seed,
-            )  # fmt: skip
+                x_tr[:, mask],
+                y_tr,
+                [x_va[:, mask]],
+                cfg,
+                val=val_arg,
+                max_epochs=self.max_epochs,
+                seed=self.seed,
+            )
             maes.append(float(np.mean(np.abs(pred - f.y_valid))))
             rhos.append(spearman(pred, f.y_valid))
-        return float(np.mean(maes) - 0.3 * np.mean(rhos) + self.lam * mask.mean())
+        return float(np.mean(maes) - 0.3 * np.mean(rhos) + self.lam * float(mask.mean()))
+
+    def batch_masks(self, masks: np.ndarray, cfg: HeadConfig = DEFAULT_HEAD) -> np.ndarray:
+        masks = np.asarray(masks, dtype=bool)
+        self.n_calls += len(masks)
+        cfgs = [cfg] * len(masks)
+        all_preds = fit_predict_batched(
+            self._x_fit,
+            self._y_fit,
+            self._x_es,
+            self._y_es,
+            self._x_val,
+            masks,
+            cfgs,
+            max_epochs=self.max_epochs,
+            seed=self.seed,
+            hovernet_slice=self.hovernet_slice,
+        )
+        return np.array(
+            [self._score_preds(fp, masks[i]) for i, fp in enumerate(all_preds)], dtype=np.float64
+        )
+
+    def batch_cfgs(self, mask: np.ndarray, cfgs: list[HeadConfig]) -> np.ndarray:
+        mask = np.asarray(mask, dtype=bool)
+        self.n_calls += len(cfgs)
+        masks = np.repeat(mask[None, :], len(cfgs), axis=0)
+        all_preds = fit_predict_batched(
+            self._x_fit,
+            self._y_fit,
+            self._x_es,
+            self._y_es,
+            self._x_val,
+            masks,
+            cfgs,
+            max_epochs=self.max_epochs,
+            seed=self.seed,
+            hovernet_slice=self.hovernet_slice,
+        )
+        return np.array([self._score_preds(fp, mask) for fp in all_preds], dtype=np.float64)
 
     def mask_fitness(self, cfg: HeadConfig = DEFAULT_HEAD):
-        return lambda mask: self.score(mask, cfg)
+        return _MaskFitnessObj(self, cfg)
 
     def hyper_fitness(self, mask: np.ndarray):
-        return lambda phi: self.score(mask, decode(phi))
+        return _HyperFitnessObj(self, np.asarray(mask, dtype=bool))
+
+    def joint_fitness(self):
+        return _JointFitnessObj(self)
