@@ -7,6 +7,8 @@ from mmf_tmb.nic.binary.ga import GeneticAlgorithm
 from mmf_tmb.nic.binary.gsk import GainingSharingKnowledge
 from mmf_tmb.nic.binary.gwo import GreyWolf
 from mmf_tmb.nic.binary.woa import WhaleOptimization
+from mmf_tmb.nic.continuous.gsk_cont import ContinuousGSK
+from mmf_tmb.nic.continuous.gwo_cont import ContinuousGreyWolf
 from mmf_tmb.nic.continuous.pso import ParticleSwarm
 from mmf_tmb.nic.random_search import random_search
 
@@ -17,7 +19,11 @@ BINARY = {
     "ga": GeneticAlgorithm,
     "woa": WhaleOptimization,
 }
-CONTINUOUS = {"pso": ParticleSwarm}
+CONTINUOUS = {
+    "pso": ParticleSwarm,
+    "gwo": ContinuousGreyWolf,
+    "gsk": ContinuousGSK,
+}
 
 
 def make(name: str, space: SearchSpace, budget: int, seed: int = 0, **params) -> Optimizer:

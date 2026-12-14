@@ -1,7 +1,8 @@
 """Alternating bilevel search: feature mask, then hyperparameters, with one level frozen at a time.
 
 Freezing one level keeps the fitness landscape stationary for the other, the same idea as the
-frozen target network in DQN. Each cycle warm-starts from the previous cycle's best.
+frozen target network in DQN. Persistent optimiser instances carry pheromone / swarm state across
+cycles, and a monotonic global incumbent prevents a later cycle from regressing.
 """
 from __future__ import annotations
 
@@ -23,6 +24,37 @@ class BilevelResult:
     fitness: float
     n_evals: int
     stages: list[OptimizeResult] = field(default_factory=list)
+    history: list[float] = field(default_factory=list)
+
+
+class _MaskStageFitness:
+    def __init__(self, joint: JointFitness, phi: np.ndarray):
+        self._joint = joint
+        self._phi = phi
+        self._batch = getattr(joint, "batch_mask", None)
+
+    def __call__(self, mask: np.ndarray) -> float:
+        return float(self._joint(mask, self._phi))
+
+    def batch(self, masks: np.ndarray) -> np.ndarray:
+        if callable(self._batch):
+            return np.asarray(self._batch(masks, self._phi), dtype=np.float64)
+        return np.array([float(self._joint(m, self._phi)) for m in masks], dtype=np.float64)
+
+
+class _HyperStageFitness:
+    def __init__(self, joint: JointFitness, mask: np.ndarray):
+        self._joint = joint
+        self._mask = mask
+        self._batch = getattr(joint, "batch_hyper", None)
+
+    def __call__(self, phi: np.ndarray) -> float:
+        return float(self._joint(self._mask, phi))
+
+    def batch(self, phis: np.ndarray) -> np.ndarray:
+        if callable(self._batch):
+            return np.asarray(self._batch(self._mask, phis), dtype=np.float64)
+        return np.array([float(self._joint(self._mask, p)) for p in phis], dtype=np.float64)
 
 
 def run_bilevel(
@@ -35,19 +67,60 @@ def run_bilevel(
     seed: int = 0,
     mask0: np.ndarray | None = None,
     phi0: np.ndarray | None = None,
+    continuous_name: str = "pso",
+    binary_params: dict | None = None,
+    continuous_params: dict | None = None,
     **params,
 ) -> BilevelResult:
-    mask = np.ones(dim, dtype=bool) if mask0 is None else mask0.astype(bool)
-    phi = np.full(phi_dim, 0.5) if phi0 is None else phi0
-    per_stage = max(1, budget // (2 * cycles))
-    stages, total, best = [], 0, float("inf")
+    if cycles < 1:
+        raise ValueError("cycles must be at least 1")
+    b_params = {**params, **(binary_params or {})}
+    c_params = dict(continuous_params or {})
+
+    cur_phi = np.full(phi_dim, 0.5, dtype=float) if phi0 is None else np.asarray(phi0, dtype=float).copy()
+    best_mask: np.ndarray | None = None if mask0 is None else np.asarray(mask0, dtype=bool).copy()
+    best_phi = cur_phi.copy()
+    best_fitness = float("inf")
+
+    n_stages = 2 * cycles
+    base = max(1, budget // n_stages)
+    rem = max(0, budget - base * n_stages)
+    stage_budgets = [base + (1 if i < rem else 0) for i in range(n_stages)]
+
+    opt_a = make(binary_name, SearchSpace("binary", dim), stage_budgets[0], seed, **b_params)
+    opt_b = make(continuous_name, SearchSpace("continuous", phi_dim), stage_budgets[1], seed + 1, **c_params)
+
+    stages: list[OptimizeResult] = []
+    history: list[float] = []
+    running_best = float("inf")
+    total = 0
+
     for c in range(cycles):
-        a = make(binary_name, SearchSpace("binary", dim), per_stage, seed + 2 * c, **params)
-        res_a = a.run(lambda m, p=phi: fitness(m, p), x0=mask)
-        mask = res_a.best_x.astype(bool)
-        b = make("pso", SearchSpace("continuous", phi_dim), per_stage, seed + 2 * c + 1)
-        res_b = b.run(lambda p, m=mask: fitness(m, p), x0=phi)
-        phi, best = res_b.best_x, res_b.best_fitness
-        stages += [res_a, res_b]
+        opt_a.budget = stage_budgets[2 * c]
+        x0_a = None if (c == 0 and mask0 is None) else best_mask
+        res_a = opt_a.run(_MaskStageFitness(fitness, best_phi), x0=x0_a)
+        cand_mask = res_a.best_x.astype(bool)
+        if res_a.best_fitness < best_fitness:
+            best_fitness = res_a.best_fitness
+            best_mask = cand_mask.copy()
+        elif best_mask is None:
+            best_mask = cand_mask.copy()
+            best_fitness = res_a.best_fitness
+        for h in res_a.history:
+            running_best = min(running_best, h)
+            history.append(running_best)
+
+        opt_b.budget = stage_budgets[2 * c + 1]
+        res_b = opt_b.run(_HyperStageFitness(fitness, best_mask), x0=best_phi)
+        if res_b.best_fitness < best_fitness:
+            best_fitness = res_b.best_fitness
+            best_phi = res_b.best_x.copy()
+        for h in res_b.history:
+            running_best = min(running_best, h)
+            history.append(running_best)
+
+        stages.extend([res_a, res_b])
         total += res_a.n_evals + res_b.n_evals
-    return BilevelResult(mask, phi, best, total, stages)
+
+    assert best_mask is not None
+    return BilevelResult(best_mask, best_phi, best_fitness, total, stages, history)

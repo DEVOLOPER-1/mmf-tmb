@@ -53,16 +53,43 @@ class BudgetedFitness:
     def exhausted(self) -> bool:
         return self.n_evals >= self.budget
 
-    def __call__(self, x: np.ndarray) -> float:
-        if self.exhausted:
-            return float("inf")
-        value = float(self._fitness(x))
+    def _record(self, x: np.ndarray, value: float) -> float:
+        value = float(value)
         self.n_evals += 1
         if value < self.best_fitness:
             self.best_fitness = value
             self.best_x = np.array(x, copy=True)
         self.history.append(self.best_fitness)
         return value
+
+    def __call__(self, x: np.ndarray) -> float:
+        if self.exhausted:
+            return float("inf")
+        return self._record(x, float(self._fitness(x)))
+
+    def evaluate_batch(self, xs: np.ndarray) -> np.ndarray:
+        """Evaluate a batch of candidates, truncating to remaining budget.
+
+        Uses `self._fitness.batch(chunk)` when available (e.g. GPU-batched inner CV), otherwise
+        falls back to sequential calls. Remaining slots beyond budget receive +inf.
+        """
+        xs = np.asarray(xs)
+        total = len(xs)
+        out = np.full(total, float("inf"), dtype=np.float64)
+        if total == 0 or self.exhausted:
+            return out
+        rem = self.budget - self.n_evals
+        chunk = xs[:rem]
+        batch_fn = getattr(self._fitness, "batch", None)
+        if callable(batch_fn):
+            vals = np.asarray(batch_fn(chunk), dtype=np.float64)
+            if len(vals) != len(chunk):
+                raise ValueError(f"batch fitness returned {len(vals)} values for {len(chunk)} inputs")
+        else:
+            vals = np.array([float(self._fitness(x)) for x in chunk], dtype=np.float64)
+        for i, (x, v) in enumerate(zip(chunk, vals, strict=True)):
+            out[i] = self._record(x, float(v))
+        return out
 
     def result(self) -> OptimizeResult:
         if self.best_x is None:
@@ -93,20 +120,35 @@ class Optimizer(ABC):
     def _search(self, fitness: BudgetedFitness, x0: np.ndarray | None) -> None: ...
 
 
-def repair_mask(mask: np.ndarray, rng: np.random.Generator) -> np.ndarray:
-    """A mask with no selected feature is not a model. Switch on one random bit."""
-    mask = np.atleast_2d(mask).copy()
-    empty = ~mask.any(axis=1)
-    if empty.any():
-        mask[empty, rng.integers(0, mask.shape[1], size=int(empty.sum()))] = True
+def repair_mask(
+    mask: np.ndarray, rng: np.random.Generator, min_features: int = 8
+) -> np.ndarray:
+    """Ensure every mask selects at least `min(dim, min_features)` features."""
+    mask = np.atleast_2d(np.asarray(mask, dtype=bool)).copy()
+    dim = mask.shape[1]
+    req = max(1, min(int(min_features), dim))
+    counts = mask.sum(axis=1)
+    under = np.flatnonzero(counts < req)
+    for row_idx in under:
+        need = req - int(counts[row_idx])
+        off = np.flatnonzero(~mask[row_idx])
+        picks = rng.choice(off, size=need, replace=False)
+        mask[row_idx, picks] = True
     return mask
 
 
-def random_masks(n: int, dim: int, density: float, rng: np.random.Generator) -> np.ndarray:
-    return repair_mask(rng.random((n, dim)) < density, rng)
+def random_masks(
+    n: int, dim: int, density: float, rng: np.random.Generator, min_features: int = 8
+) -> np.ndarray:
+    return repair_mask(rng.random((n, dim)) < density, rng, min_features=min_features)
 
 
-def sigmoid_binarize(x: np.ndarray, rng: np.random.Generator, steepness: float = 10.0) -> np.ndarray:
+def sigmoid_binarize(
+    x: np.ndarray,
+    rng: np.random.Generator,
+    steepness: float = 10.0,
+    min_features: int = 8,
+) -> np.ndarray:
     """Stochastic transfer from a unit-interval position to bits, centred on 0.5."""
     p = 1.0 / (1.0 + np.exp(-steepness * (x - 0.5)))
-    return repair_mask(rng.random(x.shape) < p, rng)
+    return repair_mask(rng.random(x.shape) < p, rng, min_features=min_features)

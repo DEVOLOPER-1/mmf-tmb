@@ -9,13 +9,17 @@ from mmf_tmb.nic.base import BudgetedFitness, Optimizer, SearchSpace, random_mas
 class _RandomSearch(Optimizer):
     def _search(self, fitness: BudgetedFitness, x0: np.ndarray | None) -> None:
         density = float(self.params.get("init_density", 0.2))
+        min_features = int(self.params.get("min_features", 8))
+        batch_size = int(self.params.get("pop", 20))
         if x0 is not None:
             fitness(x0)
         while not fitness.exhausted:
+            rem = min(batch_size, fitness.budget - fitness.n_evals)
             if self.space.kind == "binary":
-                fitness(random_masks(1, self.space.dim, density, self.rng)[0])
+                xs = random_masks(rem, self.space.dim, density, self.rng, min_features=min_features)
             else:
-                fitness(self.rng.random(self.space.dim))
+                xs = self.rng.random((rem, self.space.dim))
+            fitness.evaluate_batch(xs)
 
 
 class RandomSearchBinary(_RandomSearch):

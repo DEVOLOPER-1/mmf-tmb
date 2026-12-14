@@ -5,21 +5,31 @@ Paper-faithful vector-wise form (Fig. 7/8/9, p. 1508): each individual builds ON
 vector, updating its junior dimensions (toward the ranking neighbours prev/next plus a random
 peer) and its senior dimensions (toward a best-group, a middle and a worst-group individual),
 gated per dimension by rand <= kr. The candidate is evaluated once and accepted whole iff it
-improves. The branch condition compares against the SAME peer / middle individual that appears
-in the sharing term. The first parenthesized term is fixed in both branches; only the sharing
-term flips sign. Junior dimension count shrinks over generations, D_junior = ceil(D*(1-G/GEN)^k)
-(Eq. 1). Binarised by thresholding the real position at 0.5. pop=20 (paper NP=100) is a budget
-choice; k=10, kf=0.5, kr=0.9, p=0.1 match Table 6.
+improves. Continuous positions in [0, 1] are retained across generations and binarised
+symmetrically around 0.5 via a sigmoid transfer so kf=0.5 steps can activate 0 -> 1 bits
+without asymmetric zero-collapse.
 """
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
-from mmf_tmb.nic.base import BudgetedFitness, Optimizer, random_masks, repair_mask
+from mmf_tmb.nic.base import (
+    BudgetedFitness,
+    Optimizer,
+    random_masks,
+    repair_mask,
+    sigmoid_binarize,
+)
 
 
 class GainingSharingKnowledge(Optimizer):
     space_kind = "binary"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pos_: np.ndarray | None = None
 
     def _search(self, fitness: BudgetedFitness, x0: np.ndarray | None) -> None:
         n = int(self.params.get("pop", 20))
@@ -27,31 +37,39 @@ class GainingSharingKnowledge(Optimizer):
         k_exp = float(self.params.get("k", 10.0))  # knowledge rate exponent
         kf = float(self.params.get("kf", 0.5))  # knowledge factor
         kr = float(self.params.get("kr", 0.9))  # knowledge ratio
-        p = float(self.params.get("p", 0.1))  # share of the population in the best and worst groups
+        p = float(self.params.get("p", 0.1))  # share of the population in best/worst groups
+        steepness = float(self.params.get("steepness", 10.0))
+        min_features = int(self.params.get("min_features", 8))
         d = self.space.dim
-        generations = max(1, self.budget // n)
+        generations = max(1, math.ceil(max(0, self.budget - n) / n))
 
-        masks = random_masks(n, d, density, self.rng)
+        if self.pos_ is not None and self.pos_.shape == (n, d):
+            pos = self.pos_.copy()
+            masks = sigmoid_binarize(pos, self.rng, steepness=steepness, min_features=min_features)
+        else:
+            masks = random_masks(n, d, density, self.rng, min_features=min_features)
+            pos = masks.astype(float)
         if x0 is not None:
-            masks[0] = x0
-        pos = masks.astype(float)
-        scores = np.array([fitness(m) for m in masks])
+            m0 = repair_mask(np.asarray(x0, dtype=bool), self.rng, min_features=min_features)[0]
+            masks[0] = m0
+            pos[0] = m0.astype(float)
+
+        scores = fitness.evaluate_batch(masks)
         top = max(1, int(round(p * n)))
 
         for g in range(generations):
+            if fitness.exhausted:
+                break
             order = np.argsort(scores)
             pos, scores = pos[order], scores[order]
             d_junior = int(np.ceil(d * (1.0 - (g + 1) / generations) ** k_exp))
             idx = np.arange(n)
-            # Ranking neighbours. Paper boundary rule (Fig. 7 note): the global best gains from
-            # the next two individuals, the global worst from the previous two.
+            # Ranking neighbours (Fig. 7 boundary rule): best gains from next two, worst from prev two.
             prev = pos[np.clip(idx - 1, 0, n - 1)]
             nxt = pos[np.clip(idx + 1, 0, n - 1)]
             if n >= 3:
                 prev[0], nxt[0] = pos[1], pos[2]
                 prev[-1], nxt[-1] = pos[n - 3], pos[n - 2]
-            # The peer used in the sharing term and the peer used in the branch condition are the
-            # SAME individual (paper: if f(x_i) > f(x_r)).
             peer_idx = self.rng.integers(0, n, size=n)
             rand_peer, peer_score = pos[peer_idx], scores[peer_idx]
             better_than_peer = (scores < peer_score)[:, None]
@@ -79,10 +97,11 @@ class GainingSharingKnowledge(Optimizer):
             take = self.rng.random((n, d)) <= kr
             step = np.where(junior_dims, junior_step, senior_step)
             cand = np.where(take, np.clip(pos + kf * step, 0.0, 1.0), pos)
-            cand_masks = repair_mask(cand > 0.5, self.rng)
-            cand_scores = np.array([fitness(m) for m in cand_masks])
+            cand_masks = sigmoid_binarize(
+                cand, self.rng, steepness=steepness, min_features=min_features
+            )
+            cand_scores = fitness.evaluate_batch(cand_masks)
             improved = cand_scores < scores
             pos[improved] = cand[improved]
             scores[improved] = cand_scores[improved]
-            if fitness.exhausted:
-                break
+        self.pos_ = pos.copy()

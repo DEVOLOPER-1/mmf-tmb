@@ -1,7 +1,8 @@
 import numpy as np
 import pytest
 
-from mmf_tmb.nic import BINARY, SearchSpace, make
+from mmf_tmb.nic import BINARY, CONTINUOUS, SearchSpace, make
+from mmf_tmb.nic.base import BudgetedFitness, repair_mask
 from mmf_tmb.nic.bilevel import run_bilevel
 from mmf_tmb.nic.continuous.pso import ParticleSwarm
 
@@ -49,7 +50,7 @@ def test_binary_beats_random_search(name):
     assert mean_best(name) < mean_best("random")
 
 
-@pytest.mark.parametrize("name", ["pso", "random"])
+@pytest.mark.parametrize("name", sorted(CONTINUOUS) + ["random"])
 def test_continuous_budget_bounds_and_gain(name):
     res = make(name, SearchSpace("continuous", 4), 300, seed=2).run(sphere)
     assert res.n_evals == 300
@@ -57,11 +58,12 @@ def test_continuous_budget_bounds_and_gain(name):
     assert res.best_fitness < 0.2
 
 
-def test_pso_beats_random_on_sphere():
+@pytest.mark.parametrize("name", sorted(CONTINUOUS))
+def test_continuous_beats_random_on_sphere(name):
     best = lambda n: np.mean(  # noqa: E731
         [make(n, SearchSpace("continuous", 6), 240, seed=s).run(sphere).best_fitness for s in range(5)]
     )
-    assert best("pso") < best("random")
+    assert best(name) < best("random")
 
 
 def test_warm_start_is_evaluated():
@@ -112,3 +114,76 @@ def test_bilevel_respects_budget_and_improves():
     assert res.n_evals <= 800
     assert res.mask.any() and res.phi.shape == (2,)
     assert res.fitness < 1.0
+    assert len(res.history) == res.n_evals
+    assert all(b <= a for a, b in zip(res.history, res.history[1:], strict=False))
+
+
+def test_gsk_activates_zero_to_one_bits_without_zero_collapse():
+    """All-ones target starting from sparse 5% masks: GSK must activate 0 -> 1 bits."""
+    dim = 60
+
+    def all_ones(mask: np.ndarray) -> float:
+        return 1.0 - float(mask.mean())
+
+    res = make(
+        "gsk", SearchSpace("binary", dim), 400, seed=4, init_density=0.05, min_features=3
+    ).run(all_ones)
+    assert res.best_x.mean() > 0.5
+
+
+def test_repair_mask_enforces_min_features_and_clamps():
+    rng = np.random.default_rng(0)
+    empty = np.zeros((3, 20), dtype=bool)
+    repaired = repair_mask(empty, rng, min_features=8)
+    assert (repaired.sum(axis=1) == 8).all()
+    small = np.zeros((2, 4), dtype=bool)
+    repaired_small = repair_mask(small, rng, min_features=8)
+    assert (repaired_small.sum(axis=1) == 4).all()
+
+
+def test_budgeted_fitness_evaluate_batch_uses_batch_and_truncates():
+    calls = {"batch": 0, "single": 0}
+
+    class BatchObj:
+        def __call__(self, x):
+            calls["single"] += 1
+            return float(np.sum(x))
+
+        def batch(self, xs):
+            calls["batch"] += 1
+            return np.sum(xs, axis=1).astype(float)
+
+    bf = BudgetedFitness(BatchObj(), budget=5)
+    v1 = bf.evaluate_batch(np.ones((3, 4)))
+    v2 = bf.evaluate_batch(np.zeros((4, 4)))
+    assert calls["batch"] == 2 and calls["single"] == 0
+    assert bf.n_evals == 5 and bf.exhausted
+    assert np.all(v1 == 4.0)
+    assert np.all(v2[:2] == 0.0) and np.all(np.isinf(v2[2:]))
+
+
+def test_bilevel_does_not_seed_all_ones_and_forwards_aco_heuristic():
+    seen_first_masks = []
+    heuristic = np.linspace(0.1, 1.0, 40)
+
+    def joint(mask, phi):
+        if len(seen_first_masks) < 20:
+            seen_first_masks.append(mask.copy())
+        return float(1.0 - mask[-8:].mean() + np.sum((phi - 0.3) ** 2))
+
+    res = run_bilevel(
+        joint,
+        40,
+        2,
+        budget=120,
+        binary_name="aco",
+        cycles=2,
+        seed=5,
+        mask0=None,
+        phi0=np.array([0.5, 0.5]),
+        binary_params={"heuristic": heuristic},
+    )
+    assert not any(m.all() for m in seen_first_masks)
+    assert res.n_evals == 120
+    assert len(res.history) == 120
+    assert all(b <= a for a, b in zip(res.history, res.history[1:], strict=False))
