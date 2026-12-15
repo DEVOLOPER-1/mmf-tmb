@@ -24,7 +24,7 @@ from mmf_tmb.protocol import (
 
 @pytest.fixture
 def protocol_root(tmp_path):
-    return build_protocol_fixture(tmp_path)
+    return build_protocol_fixture(tmp_path, include_precomputed=False)
 
 
 @pytest.mark.parametrize("track", ("A", "B", "C", "D"))

@@ -6,8 +6,15 @@ import json
 import random
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 
+from mmf_tmb.proposed.precomputed import (
+    ELF_BACKBONE_DIMS,
+    ELF_BACKBONE_ORDER,
+    ELF_SHARED_FEATURE_WIDTH,
+    HOVERNET_FEATURES,
+)
 from mmf_tmb.protocol import TMB_HIGH_CUTOFF, TRACK_FILES, TRACK_SEED
 
 COHORTS = ("TCGA-UCEC", "CPTAC-UCEC", "TCGA-CESC", "TCGA-OV", "TCGA-UCS")
@@ -15,8 +22,8 @@ SUBTYPES = ("POLE", "MSI", "CN_HIGH", "CN_LOW", "NONE")
 ESTIMATORS = ("PanCanAtlas", "GDC recount", "CPTAC recount")
 
 
-def build_protocol_fixture(tmp_path: Path) -> Path:
-    """Create a small synthetic ``uterus_tmb_data`` tree and return its root."""
+def build_protocol_fixture(tmp_path: Path, include_precomputed: bool = True) -> Path:
+    """Create a synthetic data tree, optionally including precomputed feature artifacts."""
     rng = random.Random(TRACK_SEED)
     root = tmp_path / "uterus_tmb_data"
     split_dir = root / "processed" / "splits"
@@ -113,4 +120,100 @@ def build_protocol_fixture(tmp_path: Path) -> Path:
         "cohort": [row["cohort"] for row in index_rows],
         "patient_id": [row["patient_id"] for row in index_rows],
     }).write_parquet(tile_root / "slide_registry.parquet")
+
+    if include_precomputed:
+        split_by_patient = {
+            row["patient_id"]: row for row in rows_by_track["D"]
+        }
+        slide_rows = []
+        slide_lookup = []
+        for patient in index_rows:
+            patient_id = patient["patient_id"]
+            split_row = split_by_patient[patient_id]
+            for slide_index, slide_key in enumerate(patient["slide_keys"].split(";")):
+                slide_rows.append({
+                    "slide_key": slide_key,
+                    "patient_id": patient_id,
+                    "cohort": patient["cohort"],
+                    "split": split_row["split"],
+                    "n_tiles": (1 if slide_index == 0 else 3) if patient["n_slides"] > 1 else 10,
+                    "attention_weights_path": f"attention/{slide_key}.npz",
+                })
+                slide_lookup.append((patient_id, slide_key, slide_index))
+
+        embedding_root = root / "processed" / "elf_embeddings"
+        hovernet_rows = None
+        for repr_index, elf_repr in enumerate(("features_dim", "features")):
+            repr_root = embedding_root / elf_repr
+            npz_root = embedding_root / f"{elf_repr}_npz"
+            repr_root.mkdir(parents=True)
+            npz_root.mkdir(parents=True)
+            for backbone_index, backbone in enumerate(ELF_BACKBONE_ORDER):
+                width = (
+                    ELF_BACKBONE_DIMS[backbone]
+                    if elf_repr == "features_dim"
+                    else ELF_SHARED_FEATURE_WIDTH
+                )
+                rng = np.random.default_rng(
+                    TRACK_SEED + 100 * repr_index + backbone_index
+                )
+                vectors = rng.normal(size=(len(slide_rows), width)).astype(np.float32)
+                for row_index, (patient_id, _, slide_index) in enumerate(slide_lookup):
+                    if patient_id == "TCGA-UCEC-SYN000":
+                        vectors[row_index] = float(1 if slide_index == 0 else 3)
+                table = pl.DataFrame({
+                    **{
+                        name: [row[name] for row in slide_rows]
+                        for name in ("slide_key", "patient_id", "cohort", "split", "n_tiles",
+                                     "attention_weights_path")
+                    },
+                    elf_repr: vectors.tolist(),
+                })
+                table.write_parquet(repr_root / f"{backbone}.parquet")
+                np.savez_compressed(
+                    npz_root / f"{backbone}.npz",
+                    slide_key=np.asarray([row["slide_key"] for row in slide_rows]),
+                    patient_id=np.asarray([row["patient_id"] for row in slide_rows]),
+                    cohort=np.asarray([row["cohort"] for row in slide_rows]),
+                    split=np.asarray([row["split"] for row in slide_rows]),
+                    n_tiles=np.asarray([row["n_tiles"] for row in slide_rows]),
+                    attention_weights_path=np.asarray([
+                        row["attention_weights_path"] for row in slide_rows
+                    ]),
+                    **{elf_repr: vectors},
+                )
+                if hovernet_rows is None and elf_repr == "features_dim":
+                    rng_hv = np.random.default_rng(TRACK_SEED + 500)
+                    hv_vectors = rng_hv.normal(size=(len(slide_rows), len(HOVERNET_FEATURES)))
+                    for row_index, (patient_id, _, slide_index) in enumerate(slide_lookup):
+                        if patient_id == "TCGA-UCEC-SYN000":
+                            hv_vectors[row_index] = float(1 if slide_index == 0 else 3)
+                    hovernet_rows = pl.DataFrame({
+                        **{
+                            name: [row[name] for row in slide_rows]
+                            for name in ("slide_key", "patient_id", "cohort", "split", "n_tiles")
+                        },
+                        **{
+                            name: hv_vectors[:, column]
+                            for column, name in enumerate(HOVERNET_FEATURES)
+                        },
+                    })
+
+        if hovernet_rows is None:
+            raise RuntimeError("synthetic HoVer-Net fixture was not generated")
+        hovernet_root = root / "processed" / "hovernet"
+        hovernet_root.mkdir(parents=True)
+        hovernet_rows.write_parquet(hovernet_root / "hovernet.parquet")
+        cell_vec_root = hovernet_root / "per_slide"
+        cell_vec_root.mkdir()
+        hv_matrix = hovernet_rows.select(HOVERNET_FEATURES).to_numpy()
+        for row_index, (patient_id, slide_key, _) in enumerate(slide_lookup):
+            slide_dir = cell_vec_root / slide_key
+            slide_dir.mkdir()
+            payload = {
+                "patient_id": patient_id,
+                "barcode": slide_key,
+                "features": hv_matrix[row_index].tolist(),
+            }
+            (slide_dir / "cell_vec.json").write_text(json.dumps(payload) + "\n")
     return root
