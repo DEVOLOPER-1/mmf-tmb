@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -41,7 +42,7 @@ def band_hinge(mask: np.ndarray) -> float:
     return 0.01 * distance**2
 
 
-def _fallback_layout(data: Dataset, mode: str) -> GroupLayout:
+def _fallback_layout(data: Dataset, mode: str, elf_repr: str) -> GroupLayout:
     """Four contiguous subgroups per feature block for small offline fixtures."""
     groups: list[tuple[int, ...]] = []
     names: list[str] = []
@@ -69,25 +70,31 @@ def _fallback_layout(data: Dataset, mode: str) -> GroupLayout:
             if name in _BLOCKS or name == "conch"
         ),
         feature_count=data.X.shape[1],
-        elf_repr="features_dim",
+        elf_repr=elf_repr,
         modality_mode=mode,
     )
 
 
 def _fit_layout(
-    data: Dataset, x_train: np.ndarray, modality_mode: str
+    data: Dataset, x_train: np.ndarray, modality_mode: str, elf_repr: str
 ) -> tuple[GroupLayout, Any, np.ndarray]:
-    partitioner = GroupPartitioner(modality_mode=modality_mode)
+    partitioner = GroupPartitioner(elf_repr=elf_repr, modality_mode=modality_mode)
     try:
         layout = partitioner.fit(x_train)
         scalers = partitioner.fit_block_scalers(x_train)
     except ValueError:
-        expected_width = sum(ELF_BACKBONE_DIMS.values())
+        from mmf_tmb.proposed.precomputed import ELF_SHARED_FEATURE_WIDTH
+
+        expected_width = (
+            5 * ELF_SHARED_FEATURE_WIDTH
+            if elf_repr == "features"
+            else sum(ELF_BACKBONE_DIMS.values())
+        )
         if modality_mode != "elf_only":
             expected_width += sum(len(indices) for indices in HOVERNET_GROUPS.values())
         if x_train.shape[1] == expected_width:
             raise
-        layout = _fallback_layout(data, modality_mode)
+        layout = _fallback_layout(data, modality_mode, elf_repr)
         scalers = fit_block_scalers(x_train)
     return layout, scalers, scalers.transform(x_train)
 
@@ -232,6 +239,8 @@ class InnerCVObjective:
         target_transform: str = "log10",
         n_splits: int = 3,
         subtype: np.ndarray | None = None,
+        elf_repr: str = "features_dim",
+        inner_seeds: Sequence[int] | None = None,
     ):
         if modality_mode not in {"fusion", "elf_only"}:
             raise ValueError("modality_mode must be 'fusion' or 'elf_only'")
@@ -254,6 +263,12 @@ class InnerCVObjective:
         self.seed = seed
         self.modality_mode = modality_mode
         self.fidelity_mode = fidelity_mode
+        self.elf_repr = elf_repr
+        if inner_seeds is not None and len(inner_seeds) != n_splits:
+            raise ValueError(f"inner_seeds must contain exactly {n_splits} values")
+        self.inner_seeds = tuple(
+            int(value) for value in (inner_seeds or [seed + i for i in range(n_splits)])
+        )
         self.lambda_s = float(lambda_s)
         self.target_transform = target_transform
         self.subtype = subtype
@@ -352,10 +367,12 @@ class InnerCVObjective:
         groups = self.data.patient_ids[idx].astype(str)
         x_all = self.data.X[idx][:, self.feature_indices]
         self.folds = []
-        for train_local, valid_local in _stratified_group_splits(strata, groups, self.seed):
+        for train_local, valid_local in _stratified_group_splits(
+            strata, groups, self.inner_seeds[0]
+        ):
             x_train = x_all[train_local]
             layout, scalers, x_scaled = _fit_layout(
-                self._layout_data, x_train, self.modality_mode
+                self._layout_data, x_train, self.modality_mode, self.elf_repr
             )
             x_valid = scalers.transform(x_all[valid_local])
             self.folds.append(
@@ -473,7 +490,7 @@ class InnerCVObjective:
                 dropout=dropout,
                 weight_decay=wd,
                 learning_rate=lr,
-                seed=self.seed + i,
+                seed=self.inner_seeds[i],
             )
             cohorts = self.data.cohort[self.train_indices][valid_local]
             maes.append(self._weighted_mae(y_valid, pred, cohorts))
