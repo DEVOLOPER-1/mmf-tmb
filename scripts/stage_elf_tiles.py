@@ -21,6 +21,7 @@ from mmf_tmb.elf_features.drive import (
     drive_service,
     slides_folder_id,
 )
+from mmf_tmb.elf_features.io import order_by_role
 from mmf_tmb.evaluation import load_splits
 
 _TLS = threading.local()
@@ -49,9 +50,14 @@ def main() -> None:
     ap.add_argument("--drive-tiles-folder", default=None)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--order", choices=["role", "index"], default="role",
+                    help="stage development -> validation -> external_test (TCGA first), or raw order")
     args = ap.parse_args()
-    patients = set(load_splits(args.splits)["patient_id"].to_list())
+    splits = load_splits(args.splits)
+    patients = set(splits["patient_id"].to_list())
     index = pl.read_parquet(args.index).filter(pl.col("patient_id").is_in(list(patients)))
+    if args.order == "role":
+        index = order_by_role(index, splits)
     slides_id = slides_folder_id(drive_service(), args.drive_tiles_folder or TILE256_FOLDER)
     args.cache_dir.mkdir(parents=True, exist_ok=True)
 

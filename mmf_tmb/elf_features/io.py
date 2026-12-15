@@ -51,3 +51,20 @@ def elf_dir_to_npy(elf_dir: str | Path, fm_key: str, out_dir: str | Path, expect
         np.save(dest, v)
         n += 1
     return n
+
+
+ROLE_PRIORITY = {"development": 0, "validation": 1, "external_test": 2}
+
+
+def order_by_role(index, splits):
+    """Order patients development -> validation -> external_test, keeping index order within a role.
+
+    The manifest is sorted alphabetically by patient_id, which puts CPTAC (C3L-*) before TCGA.
+    For training we want the TCGA development and validation slides embedded first and the CPTAC
+    external-test slides last, so sort by split role (stable). Pass the loaded split frame.
+    """
+    import polars as pl
+
+    df = index.join(splits.select(["patient_id", "role"]), on="patient_id", how="left")
+    df = df.with_columns(pl.col("role").replace_strict(ROLE_PRIORITY, default=99).alias("_role_pri"))
+    return df.sort("_role_pri", maintain_order=True).drop("_role_pri")
