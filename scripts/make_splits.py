@@ -143,11 +143,14 @@ def main():
             # enumerate instead of hash(): hash() is salted per process and would not reproduce
             assign = split_70_15_15(group, random.Random(args.seed + 2 + offset))
             for r in group:
-                b_rows.append({**r, "track": "B_pooled", "split": assign[r["patient_id"]],
-                               "fold": -1})
+                split = assign[r["patient_id"]]
+                role = {"train": "training", "val": "validation", "test": "internal_test"}[split]
+                b_rows.append({**r, "track": "B_pooled", "split": split, "fold": -1,
+                               "role": role})
         else:
             for r in group:
-                b_rows.append({**r, "track": "B_pooled", "split": "train_only", "fold": -1})
+                b_rows.append({**r, "track": "B_pooled", "split": "train_only", "fold": -1,
+                               "role": "train_only"})
     df_b = pl.DataFrame(b_rows, infer_schema_length=None).sort(["split", "cohort", "patient_id"])
     df_b.write_csv(out / "track_b_pooled.csv")
     print("\nTrack B (train_only = too few positives to evaluate):")
@@ -158,8 +161,10 @@ def main():
     for held in sorted(evaluable):
         for cohort, group in sorted(by_cohort.items()):
             for r in group:
+                split = "test" if cohort == held else "train"
+                role = "internal_test" if split == "test" else "development"
                 c_rows.append({**r, "track": "C_loco", "held_out": held,
-                               "split": "test" if cohort == held else "train", "fold": -1})
+                               "split": split, "fold": -1, "role": role})
     df_c = pl.DataFrame(c_rows, infer_schema_length=None).sort(["held_out", "split", "patient_id"])
     df_c.write_csv(out / "track_c_leave_one_cohort_out.csv")
     print("\nTrack C:")
