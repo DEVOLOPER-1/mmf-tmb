@@ -25,6 +25,16 @@ def parse_xy(name: str) -> tuple[int, int]:
     return int(x), int(y)
 
 
+def tiles_tar_ok(path: str | Path) -> bool:
+    """True if tiles.tar opens and its member table reads fully (catches truncated downloads)."""
+    try:
+        with tarfile.open(path) as tf:
+            tf.getmembers()
+        return True
+    except (tarfile.ReadError, tarfile.ExtractError, EOFError, OSError, ValueError):
+        return False
+
+
 def iter_slide_tiles(slide_dir: str | Path):
     """Yield (x, y, uint8 HxWx3 RGB) for each kept tile in slide_dir/tiles.tar."""
     slide_dir = Path(slide_dir)

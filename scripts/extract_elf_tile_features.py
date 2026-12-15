@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import tarfile
 import time
 from pathlib import Path
 
@@ -82,7 +83,24 @@ def _run_shard(rank: int, tasks: list, cfg: dict, slides_id: str | None) -> None
                 srv, slides_id, key, Path(cfg["stage_dir"]), mpp, cfg["fov"]
             )
         elif cfg["source"] == "cache":
-            tiles, coords = _collect_from_dir(Path(cfg["tiles_cache"]) / key, mpp, cfg["fov"])
+            cache_dir = Path(cfg["tiles_cache"]) / key
+            try:
+                tiles, coords = _collect_from_dir(cache_dir, mpp, cfg["fov"])
+            except (tarfile.ReadError, tarfile.ExtractError, EOFError):
+                # Corrupt/truncated tiles.tar from an interrupted download: re-fetch and retry once.
+                from mmf_tmb.elf_features.drive import (
+                    download_tiles_tar,
+                    drive_service,
+                    slides_folder_id,
+                )
+                if srv is None:
+                    srv = drive_service()
+                if slides_id is None:
+                    slides_id = slides_folder_id(srv)
+                (cache_dir / "tiles.tar").unlink(missing_ok=True)
+                print(f"[w{rank}] re-downloading corrupt tiles.tar for {key}", flush=True)
+                download_tiles_tar(srv, slides_id, key, cache_dir)
+                tiles, coords = _collect_from_dir(cache_dir, mpp, cfg["fov"])
         else:
             tiles, coords = _collect_from_dir(Path(cfg["data_root"]) / sdir, mpp, cfg["fov"])
         if not tiles:

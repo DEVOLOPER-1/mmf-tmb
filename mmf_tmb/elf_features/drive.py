@@ -43,17 +43,31 @@ def slides_folder_id(srv, tile256: str = TILE256_FOLDER) -> str:
     return child_id(srv, tile256, "slides")
 
 
-def download_tiles_tar(srv, slides_id: str, slide_key: str, dest_dir: str | Path) -> Path:
-    """Materialize one slide's tiles.tar into dest_dir; return the local tar path."""
+def download_tiles_tar(srv, slides_id: str, slide_key: str, dest_dir: str | Path,
+                       retries: int = 3) -> Path:
+    """Materialize one slide's tiles.tar into dest_dir; return the local tar path.
+
+    Validates the download (byte size against Drive metadata + a full tar member-table read) and
+    retries on a truncated/corrupt file, so an interrupted transfer never leaves a bad tiles.tar
+    that later crashes tile loading with tarfile.ReadError.
+    """
+    from mmf_tmb.elf_features.tiles import tiles_tar_ok
+
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     slide_id = child_id(srv, slides_id, slide_key)
     tar_id = child_id(srv, slide_id, "tiles.tar", folder=False)
+    meta = srv.files().get(fileId=tar_id, fields="size", supportsAllDrives=True).execute(num_retries=3)
+    expected = int(meta.get("size", 0))
     out = dest / "tiles.tar"
-    req = srv.files().get_media(fileId=tar_id, supportsAllDrives=True)
-    with open(out, "wb") as fh:
-        dl = MediaIoBaseDownload(fh, req)
-        done = False
-        while not done:
-            _, done = dl.next_chunk()
-    return out
+    for _attempt in range(retries):
+        with open(out, "wb") as fh:
+            dl = MediaIoBaseDownload(fh, srv.files().get_media(fileId=tar_id, supportsAllDrives=True))
+            done = False
+            while not done:
+                _, done = dl.next_chunk()
+        size_ok = expected == 0 or out.stat().st_size == expected
+        if size_ok and tiles_tar_ok(out):
+            return out
+        out.unlink(missing_ok=True)
+    raise OSError(f"tiles.tar for {slide_key} still corrupt after {retries} downloads")
