@@ -18,7 +18,7 @@ import numpy as np
 import polars as pl
 
 from mmf_tmb.elf_features.encoders import encode_slide, make_encoder
-from mmf_tmb.elf_features.io import write_patch_h5
+from mmf_tmb.elf_features.io import order_by_role, write_patch_h5
 from mmf_tmb.elf_features.specs import FM_SPECS
 from mmf_tmb.elf_features.tiles import iter_slide_tiles, resample_to_mpp, stitch_2x2_to_256um
 from mmf_tmb.evaluation import load_splits
@@ -127,12 +127,18 @@ def main() -> None:
     ap.add_argument("--store-dir", default=None, type=Path,
                     help="npy store; a slide counts as done once its pooled npy exists (lets the "
                          "launcher prune patch h5 after each sub-batch without re-extracting)")
+    ap.add_argument("--order", choices=["role", "index"], default="role",
+                    help="process development -> validation -> external_test (TCGA training slides "
+                         "first, CPTAC last), or raw manifest (alphabetical) order")
     args = ap.parse_args()
 
     dataset = args.dataset or ("track_d_10x" if args.fov == "10x" else "track_d")
     fm_list = list(FM_SPECS) if args.fm == "all" else [args.fm]
-    patients = set(load_splits(args.splits)["patient_id"].to_list())
+    splits = load_splits(args.splits)
+    patients = set(splits["patient_id"].to_list())
     index = pl.read_parquet(args.index).filter(pl.col("patient_id").is_in(list(patients)))
+    if args.order == "role":
+        index = order_by_role(index, splits)
     for fm in fm_list:
         (args.out_root / FM_SPECS[fm].elf_flag / dataset / "h5_files").mkdir(
             parents=True, exist_ok=True
