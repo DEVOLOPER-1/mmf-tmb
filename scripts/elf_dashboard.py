@@ -9,6 +9,7 @@ not patch h5. Run on the compute node (the stores are node-local /tmp).
 from __future__ import annotations
 
 import html
+import json
 import os
 import re
 import time
@@ -52,6 +53,14 @@ def _tail(path: Path, n: int = 400_000) -> str:
 
 
 def snapshot() -> dict:
+    # Login-node mode: read the NFS JSON snapshot refreshed by elf_snapshot.py via srun, so the
+    # dashboard + tunnel can live on the login node and survive extraction chunk rollovers.
+    snap_file = os.environ.get("ELF_SNAPSHOT")
+    if snap_file and Path(snap_file).is_file():
+        try:
+            return json.loads(Path(snap_file).read_text())
+        except Exception:
+            pass
     per = {}
     for flag, fm in FMS:
         h5 = _count(PATCH / flag / DATASET / "h5_files", "*.h5")
