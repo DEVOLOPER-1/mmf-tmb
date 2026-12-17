@@ -17,6 +17,41 @@ from googleapiclient.http import MediaIoBaseDownload
 CREDS = os.path.expanduser("~/.config/pydata/pydata_google_credentials.json")
 TILE256_FOLDER = "1o6ilJCn20U0XSjMCr50MU5vVvxTF3H4Y"
 
+# phase_2/Proposed_ELF_NIC_TrackD/embeddings/slide_npy/<fm> — the shared upload target. Both the
+# HPC chain and the Molab notebook write here, so a slide already pooled on Drive must be skipped
+# by the HPC extractor (its local --store-dir done-check alone would re-encode Molab's slides).
+SLIDE_NPY_FOLDERS = {
+    "uni": "1RKLjPveb3V0ZjFTPZPFEUTyKaNZiDsvA",
+    "conch": "1mGYQhVaSCO4tLHd7rLkCTPf9LRJQeYqO",
+    "gigapath": "1tliBUXNcO2PRhHBHFFvjxdzap2tSXWE3",
+    "virchow2": "1c49_j4UtmA5QLcsm5yPEUxAkhgIZlIj0",
+    "h0": "1K-2BsvfNqJGC38IiwcbdbxORqysWAyER",
+}
+
+
+def drive_done_keys(srv, fms) -> set:
+    """Slide keys whose pooled .npy exists on Drive for EVERY fm in fms (intersection).
+
+    Lets the HPC extractor skip slides the Molab notebook (or a prior run) already uploaded,
+    so the two producers do not re-encode each other's completed slides.
+    """
+    sets = []
+    for fm in fms:
+        fid = SLIDE_NPY_FOLDERS[fm]
+        names, tok = set(), None
+        while True:
+            r = srv.files().list(
+                q=f"'{fid}' in parents and trashed=false",
+                fields="nextPageToken,files(name)", pageSize=1000, pageToken=tok,
+                supportsAllDrives=True, includeItemsFromAllDrives=True,
+            ).execute(num_retries=3)
+            names.update(f["name"][:-4] for f in r.get("files", []) if f["name"].endswith(".npy"))
+            tok = r.get("nextPageToken")
+            if not tok:
+                break
+        sets.append(names)
+    return set.intersection(*sets) if sets else set()
+
 
 def drive_service():
     creds = Credentials.from_authorized_user_file(CREDS)

@@ -162,6 +162,9 @@ def main() -> None:
                     help="encode all pending FMs per slide concurrently on separate CUDA streams "
                          "(--fm all only); per-slide time ~max(FM) instead of sum(FM). Pick "
                          "--batch-size to fit the slice VRAM (weights ~10 GB + 5x activations).")
+    ap.add_argument("--drive-done", action="store_true",
+                    help="skip slides whose pooled npy already exists on Drive for all FMs "
+                         "(avoids re-encoding slides the Molab notebook already uploaded).")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--workers", type=int, default=1, help="parallel GPU workers (shard slides)")
     ap.add_argument("--limit", type=int, default=0, help="process first N pending slides (0 = all)")
@@ -197,13 +200,20 @@ def main() -> None:
     elif args.data_root is None:
         ap.error("--source local requires --data-root")
 
+    drive_done = set()
+    if args.drive_done:
+        from mmf_tmb.elf_features.drive import drive_done_keys, drive_service
+
+        drive_done = drive_done_keys(drive_service(), fm_list)
+        print(f"drive done-set: {len(drive_done)} slides already pooled on Drive (skipped)", flush=True)
+
     tasks = []
     for row in index.iter_rows(named=True):
         keys = str(row["slide_keys"]).split(";")
         dirs = str(row["slide_dirs"]).split(";")
         mpp = float(row.get("effective_mpp") or 0.5)
         for i, key in enumerate(keys):
-            if not key:
+            if not key or key in drive_done:
                 continue
             pending = [
                 fm for fm in fm_list
