@@ -32,6 +32,9 @@ uterus_tmb_data/
 # local config with machine paths / credentials
 configs/hpc.json
 configs/local.json
+.env
+.env.*
+!.env.example
 
 # HPC orchestration and cluster runbooks: infrastructure, not the replication.
 # Kept on disk for the cluster, deliberately untracked here.
@@ -54,5 +57,5 @@ manifests/30_*
 /.agentbridge/
 
 # local agent orientation: kept on disk, deliberately not pushed
-AGENT.md
+AGENTS.md
 .hermes/
