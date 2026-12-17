@@ -1463,6 +1463,10 @@ def _():
                     value="",
                     label="Hugging Face token with the 5 gated repos granted (seeker20th). Leave empty to reuse the cached token",
                 ),
+                "gdrive_client_secret": mo.ui.text(
+                    value="",
+                    label="Google Drive OAuth client secret (the installed-app client's secret string). Needed once for first-run Drive consent; leave empty if Drive creds are already cached or GDRIVE_CLIENT_SECRET is set",
+                ),
                 "cohort_scope": mo.ui.radio(
                     options=[
                         "Track D split (embedded splits/track_d.csv — 1,664 patients, role-ordered)",
@@ -1546,6 +1550,7 @@ def _(settings):
             "output_drive_dest": "uterus_tmb_data/nature_inspired_project/phase_2",
             "experiment_folder_name": "Proposed_ELF_NIC_TrackD/embeddings",
             "hf_token": "",
+            "gdrive_client_secret": "",
             "cohort_scope": "Track D split (embedded splits/track_d.csv — 1,664 patients, role-ordered)",
             "fov": "10x",
             "fms": "uni, conch, gigapath, virchow2, h0",
@@ -1570,6 +1575,7 @@ def _(settings):
     OUTPUT_DEST_STR = S["output_drive_dest"].strip()  # are absolute paths — keep them so
     EXP_FOLDER_NAME = S["experiment_folder_name"].strip().strip("/")
     HF_TOKEN_STR = str(S["hf_token"]).strip()
+    GDRIVE_SECRET_STR = str(S.get("gdrive_client_secret", "")).strip() or os.environ.get("GDRIVE_CLIENT_SECRET", "")
     COHORT_SCOPE = S["cohort_scope"]
     ELF_FOV = S["fov"]
     _fm_raw = [p.strip().lower() for p in str(S["fms"]).split(",") if p.strip()]
@@ -1611,6 +1617,7 @@ def _(settings):
         ELF_FOV,
         EXP_FOLDER_NAME,
         FMS,
+        GDRIVE_SECRET_STR,
         HF_TOKEN_STR,
         LOG_PATH,
         OUTPUT_DEST_STR,
@@ -1629,7 +1636,7 @@ def _(settings):
 
 
 @app.cell
-def _(STORAGE):
+def _(GDRIVE_SECRET_STR, STORAGE):
     # ---- One-time Google Drive authorization (marimo UI OAuth flow; same transport as
     # TCGA_UCEC_HoverNet_Molab.py / TCGA_UCEC_GigaPath_Molab.py). gdrive-fsspec
     # authenticates through pydata-google-auth, whose console prompt (stdin) does not work
@@ -1657,7 +1664,7 @@ def _(STORAGE):
         _gdrive_web_client = {
             "installed": {
                 "client_id": "262006177488-ka1m0ue4fptfmt9siejdd5lom7p39upa.apps.googleusercontent.com",
-                "client_secret": os.environ.get("GDRIVE_CLIENT_SECRET", ""),  # supplied at runtime; not committed,
+                "client_secret": GDRIVE_SECRET_STR,  # from the settings form (or GDRIVE_CLIENT_SECRET env),
                 "redirect_uris": ["https://pydata-google-auth.readthedocs.io/en/latest/oauth.html"],
                 "auth_uri": "https://accounts.google.com/o/oauth2/auth",
                 "token_uri": "https://oauth2.googleapis.com/token",

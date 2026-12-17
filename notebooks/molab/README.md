@@ -42,5 +42,8 @@ The notebook embeds two third-party files verbatim as compressed bitstrings:
 inherits GPL-3.0 and the CONCH portion is non-commercial; keep this notebook out of any MIT-only
 redistribution of the repository. The five tile-FM weights are gated and downloaded from Hugging
 Face into the session-local cache; they are never copied to Drive. The Google OAuth client is an
-installed-app (desktop) client; its secret is supplied at runtime via the `GDRIVE_CLIENT_SECRET`
-environment variable and is not committed.
+installed-app (desktop) client. Its secret is not committed (the repo's secret-scanning push
+protection blocks it); paste it into the settings form's `gdrive_client_secret` field for first-run
+Drive consent, or set `GDRIVE_CLIENT_SECRET` for headless runs. Once consent completes the
+credentials are cached at `~/.config/pydata/pydata_google_credentials.json` and the field can be
+left empty.
