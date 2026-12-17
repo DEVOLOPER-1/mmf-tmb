@@ -129,7 +129,8 @@ class TridentEncoder(TileEncoder):
 
         self._model = encoder_factory(model_name="conch_v15")
         self._model = self._model.to(self.device).eval()
-        # CONCH v1.5's own preprocessing (CLIP-style norm), not ImageNet — required for correct features.
+        # CONCH v1.5's own eval_transforms (measured on the cluster: Resize448 BILINEAR +
+        # CenterCrop448 + ToTensor + ImageNet norm, fp16). An earlier "CLIP-style" comment was wrong.
         self._transform = self._model.eval_transforms
         self._precision = getattr(self._model, "precision", torch.float16)
         print(f"[conch] TRIDENT conch_v15 on {self.device}, precision={self._precision}", flush=True)
