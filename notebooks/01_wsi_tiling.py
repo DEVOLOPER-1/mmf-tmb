@@ -16,6 +16,7 @@
 #     "tqdm==4.70.1",
 #     "fsspec==2026.9.0",
 #     "google-api-python-client==2.201.0",
+#     "mmf-tmb @ git+https://github.com/DEVOLOPER-1/mmf-tmb@f44b90c741df7d769886a7bc446785e48d5e5112",
 # ]
 # ///
 

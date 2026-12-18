@@ -10,6 +10,7 @@
 #     "scipy>=1.11",
 #     "shap>=0.45",
 #     "torch>=2.1",
+#     "mmf-tmb @ git+https://github.com/DEVOLOPER-1/mmf-tmb@f44b90c741df7d769886a7bc446785e48d5e5112",
 # ]
 # ///
 

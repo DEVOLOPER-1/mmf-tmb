@@ -32,6 +32,7 @@
 #     "scikit-image",
 #     "opencv-python==5.1.0.95",
 #     "einops",
+#     "mmf-tmb @ git+https://github.com/DEVOLOPER-1/mmf-tmb@f44b90c741df7d769886a7bc446785e48d5e5112",
 # ]
 # ///
 #
