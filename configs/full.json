@@ -7,7 +7,7 @@
   "TCGA-OV"
  ],
  "storage": "Google Drive (Molab)",
- "drive_root_id": "1lrkoVtcmT1uKwNGVqvAV6HxKWMWg70x6",
+ "drive_root_id": "REPLACE_WITH_DRIVE_FOLDER_ID",
  "overwrite": "skip existing (resume)",
  "slide_limit": 0,
  "max_gb": 0,

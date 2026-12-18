@@ -1,6 +1,6 @@
 """Assemble patient-level 20-d HoVer-Net nuclear features from Google Drive or a local folder.
 
-Default Drive folder: 1WBacUFLaej-L_z_nkLyRhuDd3kwkn9d9 (DTFD HoVer-Net outputs).
+Drive folder: the one named by UTERUS_HOVERNET_FOLDER_ID (DTFD HoVer-Net outputs), or --folder-id.
 Supports:
   - `cell_features.csv` (`ID, f1..f20`, fast path)
   - `<barcode>/cell_vec.json`
@@ -138,6 +138,8 @@ def main() -> None:
     if args.local_dir is not None:
         table = load_hovernet_dir(args.local_dir, index_path=args.index)
     else:
+        if not args.folder_id:
+            ap.error("set --folder-id or UTERUS_HOVERNET_FOLDER_ID (or pass --local-dir)")
         table = assemble_from_drive(
             args.folder_id,
             index_path=args.index,

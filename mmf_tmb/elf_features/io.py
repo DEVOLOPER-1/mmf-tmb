@@ -1,10 +1,13 @@
 """Patch-feature h5 IO and ELF-output conversion. Pure numpy/h5py — unit-testable without torch."""
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 import h5py
 import numpy as np
+
+from mmf_tmb.elf_features.specs import ELF_SLIDE_ENCODER_SHA256
 
 
 def write_patch_h5(path: str | Path, features: np.ndarray, coords: np.ndarray | None = None) -> Path:
@@ -68,3 +71,27 @@ def order_by_role(index, splits):
     df = index.join(splits.select(["patient_id", "role"]), on="patient_id", how="left")
     df = df.with_columns(pl.col("role").replace_strict(ROLE_PRIORITY, default=99).alias("_role_pri"))
     return df.sort("_role_pri", maintain_order=True).drop("_role_pri")
+
+
+def sha256_file(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_elf_checkpoint(path: str | Path, expected_sha256: str = ELF_SLIDE_ENCODER_SHA256) -> str:
+    """Return the sha256 of the ELF slide-encoder checkpoint, or raise if it is not the pinned file.
+
+    A random or mismatched checkpoint still loads into ELFSlideEncoder and returns plausible
+    vectors, so the check has to happen before pooling, not after."""
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"ELF slide-encoder checkpoint missing: {path}")
+    actual = sha256_file(path)
+    if actual != expected_sha256:
+        raise ValueError(
+            f"ELF checkpoint sha256 mismatch for {path}: got {actual}, expected {expected_sha256}"
+        )
+    return actual

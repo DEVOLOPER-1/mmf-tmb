@@ -26,7 +26,7 @@ split. The two models use different feature extractors and do not share a featur
 
 The headline protocol is Track D: fit on 1,285 TCGA development patients (UCEC, CESC, OV, UCS),
 early-stop on 141 validation patients, then score 238 CPTAC-UCEC patients once. CPTAC is never used
-for fitting or model selection. `docs/SPLIT_PROTOCOL.md` defines all tracks;
+for fitting or model selection. `docs/SPLIT_PROTOCOL.md` defines the Track D split;
 `docs/EVALUATION_PROTOCOL.md` defines the metrics and leakage controls.
 
 ## Technology

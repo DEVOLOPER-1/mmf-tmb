@@ -1,6 +1,6 @@
-"""Tile loading from the Track A per-slide store, magnification resampling, and 10x FoV stitching.
+"""Tile loading from the per-slide tile store, magnification resampling, and 10x FoV stitching.
 
-Track A layout (docs/DATA_LAYOUT.md): slides/<COHORT>__<PATIENT>__<SLIDE>/tiles.tar holds the
+Tile store layout (docs/DATA_LAYOUT.md): slides/<COHORT>__<PATIENT>__<SLIDE>/tiles.tar holds the
 kept tiles as <x>_<y>.jpg at 0.5 um/px (20X), 256 px (128 um FoV). Upstream ELF pretrained
 `elf_slide_encoder.pth` on 10X (256 um FoV) patches; `stitch_2x2_to_256um` groups adjacent 2x2
 20X tiles into a 512x512 canvas and downsamples to 256x256 @ 1.0 um/px (256 um FoV), cutting
@@ -16,13 +16,23 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-NATIVE_MPP = 0.5  # Track A tiles are 0.5 um/px = 20X
+NATIVE_MPP = 0.5  # Source tiles are 0.5 um/px = 20X
 
 
 def parse_xy(name: str) -> tuple[int, int]:
     stem = Path(name).stem
     x, y = stem.split("_")[:2]
     return int(x), int(y)
+
+
+def tiles_tar_ok(path: str | Path) -> bool:
+    """True if tiles.tar opens and its member table reads fully (catches truncated downloads)."""
+    try:
+        with tarfile.open(path) as tf:
+            tf.getmembers()
+        return True
+    except (tarfile.ReadError, tarfile.ExtractError, EOFError, OSError, ValueError):
+        return False
 
 
 def iter_slide_tiles(slide_dir: str | Path):
@@ -58,7 +68,7 @@ def resample_to_mpp(
 def _infer_grid_step(coords: list[tuple[int, int]], fallback: int) -> int:
     """Infer level-0 pixel stride between adjacent tiles from their (x, y) coordinates.
 
-    Track A tiles store level-0 pixel origins (`col * step0, row * step0`), where `step0` is 256
+    The tile store writes level-0 pixel origins (`col * step0, row * step0`), where `step0` is 256
     for 20X slides (0.50 um/px) and 512 for 40X slides (0.25 um/px). Taking the GCD of all
     positive coordinate differences across both axes recovers `step0` even with missing tiles.
     """

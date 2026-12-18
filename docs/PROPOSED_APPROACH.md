@@ -19,8 +19,8 @@ Every variant is scored under Track D by `mmf_tmb/evaluation.py`, alongside CAMI
 | HoVer-Net (optional) | `hovernet` (`hv_*`) | 20 |
 
 Upstream ELF (Luo et al. 2026) pretrained `elf_slide_encoder.pth` on 10x patches (256 um field of
-view). Track A tiles are 256 px at 0.50 um/px (20x, 128 um field of view, 8,926,677 kept tiles
-across 2,003 slides). `scripts/extract_elf_tile_features.py` defaults to `--fov 10x`, stitching
+view). The source tiles are 256 px at 0.50 um/px (20x, 128 um field of view). The 2,003 Track D slides
+contain 8,926,677 tiles in total (sum of `n_tiles` over the 1,664 Track D patients in the index). `scripts/extract_elf_tile_features.py` defaults to `--fov 10x`, stitching
 adjacent 2x2 tiles into 512x512 canvases and downsampling to 256x256 at 1.0 um/px (`track_d_10x`).
 That matches ELF's pretrained field of view and cuts patch count and single-GPU compute roughly 4x,
 while `--fov 20x` (`track_d`) remains available without colliding with cached 20x files.
@@ -32,8 +32,8 @@ backbone.
 
 HoVer-Net 20-d nuclear features (5 PanNuke cell-type proportions plus 15 polygon contour morphology
 means) are derived solely from H&E nuclear segmentation, so they comply with the H&E-only contract.
-`mmf_tmb/proposed/hovernet.py` and `scripts/assemble_hovernet.py` assemble them from Drive folder
-`1WBacUFLaej-L_z_nkLyRhuDd3kwkn9d9` (`cell_features.csv`, `<barcode>/cell_vec.json`, or
+`mmf_tmb/proposed/hovernet.py` and `scripts/assemble_hovernet.py` assemble them from the Drive folder
+named by `UTERUS_HOVERNET_FOLDER_ID` (`cell_features.csv`, `<barcode>/cell_vec.json`, or
 `<barcode>/json.tar.gz`), drop zero-nuclei or non-finite rows, map IDs to canonical `patient_id`,
 and mean-pool multi-slide patients.
 
@@ -133,7 +133,7 @@ mmf_tmb/nic/            modular optimisers behind Optimizer.run(fitness)
   bilevel.py            stateful alternating mask / hyperparameter cycles
   registry.py           name-to-class lookup
 mmf_tmb/proposed/       data, hovernet, normalize, head, fitness, pipeline, report, stats, explain
-scripts/                extract_elf_tile_features.py, embed_elf.py, assemble_hovernet.py, upload_proposed.py
+scripts/                extract_elf_tile_features.py, embed_elf.py, assemble_hovernet.py
 notebooks/benchmarking/Proposed_ELF_NIC/elf_nic_benchmark.py   thin marimo front end
 ```
 

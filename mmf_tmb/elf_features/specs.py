@@ -3,7 +3,7 @@ ELF's inference/preprocess_patch_features (virchow2 2560 -> 1280 reduction happe
 
 patch_dim = width of the h5 'features' we write; slide_dim = width of ELF features_dim, which
 must equal mmf_tmb.proposed.data.BACKBONES[key]. All five FMs are 20X-native (0.5 um/px), which
-matches the Track A tiles (tile256_mpp0.50); ELF's README says "10X" but the encoders themselves
+matches the source tiles (tile256_mpp0.50); ELF's README says "10X" but the encoders themselves
 are 0.5 mpp, so default target_mpp=0.5 (native). Confirm against ELF published embeddings on the
 cluster before the full run.
 """
@@ -63,3 +63,11 @@ FM_SPECS: dict[str, FMSpec] = {
         "dynamic_img_size=False); ToTensor + Normalize(H0 mean/std); model(x) -> [B,1536]; 0.5 mpp",
     ),
 }
+
+
+# Pretrained ELF slide encoder (luoxd96/ELF, GPL-3.0 weights). Every loader that touches this file
+# must verify it against the pin below before use. Verified 2026-12-18 against the HF file.
+ELF_SLIDE_ENCODER_REPO = "luoxd96/ELF"
+ELF_SLIDE_ENCODER_FILE = "elf_slide_encoder.pth"
+ELF_SLIDE_ENCODER_BYTES = 621629
+ELF_SLIDE_ENCODER_SHA256 = "84464b4c83834f4b82df8e12b569c51af77e52a3d5010b8b4e2310431d5da23d"

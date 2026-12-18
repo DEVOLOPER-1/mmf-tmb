@@ -1,6 +1,6 @@
 # ELF model access and inventory
 
-`lilab-stanford/ELF` ensembles 5 pathology tile foundation models through 1 pretrained slide-level ABMIL aggregator (`luoxd96/ELF`), making 6 Hugging Face repositories in total. Checked on `2026-12-12` under Hugging Face account `seeker20th`: **all 6 models are unlocked** (`luoxd96/ELF` is open and ungated, and all 5 tile foundation models are granted with repository files downloadable).
+`lilab-stanford/ELF` ensembles 5 pathology tile foundation models through 1 pretrained slide-level ABMIL aggregator (`luoxd96/ELF`), making 6 Hugging Face repositories in total. Checked on `2026-12-12` with one Hugging Face account: **all 6 models are unlocked** (`luoxd96/ELF` is open and ungated, and all 5 tile foundation models are granted with repository files downloadable).
 
 ## Model inventory and access status
 
@@ -19,7 +19,7 @@ Virchow2 outputs 2560-d embeddings that ELF reduces via `0.5 * (x[..., :1280] + 
 
 ## Browser session log
 
-All checks were run through the browser on `2026-12-12` while signed into Hugging Face as `seeker20th`. No GitHub Releases or Zenodo links exist in `lilab-stanford/ELF` (`README.md` only links Google Drive folders with pre-extracted EBRAINS patch features and evaluation slide embeddings).
+All checks were run in a browser on `2026-12-12`. No GitHub Releases or Zenodo links exist in `lilab-stanford/ELF` (`README.md` only links Google Drive folders with pre-extracted EBRAINS patch features and evaluation slide embeddings).
 
 1. Inspected `https://github.com/lilab-stanford/ELF` (`README.md`, `inference/model.py`, `inference/extract_multiple_model_slide_embedding.py`, `inference/extract_multiple_model.sh`, and `pretrain/pretrain_attention_weight_multiple_model.py`).
 2. Verified `https://huggingface.co/luoxd96/ELF` is open and ungated, with `elf_slide_encoder.pth` (622 kB), `modeling_elf.py`, `config.json`, and `requirements.txt` downloadable directly.
@@ -34,5 +34,5 @@ Any Track D experiment using ELF in `mmf-tmb` stays bound to the rules in `AGENT
 
 - **H&E-only input and fixed splits:** Only tile images enter each backbone (for `conch_v1_5`, only the vision tower runs, with no text or RNA inputs). Patient splits come strictly from `splits/track_d.csv`, CPTAC-UCEC stays untouched until final evaluation, and scoring runs through `mmf_tmb/evaluation.py` at the fixed 10 mut/Mb cutoff.
 - Per-backbone feature passes: Each encoder maps the same tiled slides into a separate embedding store before ELF slide pooling, just as CAMIL (RetCCL) and DTFD-Cell (CLAM `resnet50_baseline`) keep separate feature directories. `inference/extract_multiple_model.sh` also accepts subsets via the `FMS` environment variable for ablation runs.
-- Cluster authentication and storage: Export a read-scoped `HF_TOKEN` for `seeker20th` on Slurm compute nodes, and point both `HF_HOME` and `UTERUS_FEATURE_DIR` at node-local `/tmp`. The five tile foundation model repositories total `17.34 GB` (`5.31 + 4.54 + 1.21 + 1.23 + 5.05 GB`), which combined with per-slide tile embeddings exceeds the 30 GB NFS home quota.
+- Cluster authentication and storage: Export a read-scoped `HF_TOKEN` (for the account that has access to the gated models) on compute nodes, and point both `HF_HOME` and `UTERUS_FEATURE_DIR` at node-local `/tmp`. The five tile foundation model repositories total `17.34 GB` (`5.31 + 4.54 + 1.21 + 1.23 + 5.05 GB`), which combined with per-slide tile embeddings exceeds the 30 GB NFS home quota.
 - Licensing separation: `mmf-tmb` is MIT (`LICENSE`), whereas `luoxd96/ELF` is GPL-3.0 and `UNI`, `conchv1_5`, and `Virchow2` are CC-BY-NC-ND-4.0 (non-commercial academic use only, no weight redistribution). Keep downloaded weights out of git and call ELF scripts externally rather than copying GPL-3.0 code into the MIT `mmf_tmb` package.

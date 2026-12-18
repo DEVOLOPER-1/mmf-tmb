@@ -116,7 +116,7 @@ with app.setup:
         fold_seed: int = 1337  # helpers.py crossval_ random_state=1337 (model init only, not the split)
         # Track D partition, shared by every model in this project. See docs/EVALUATION_PROTOCOL.md.
         split_file: str = os.environ.get(
-            "UTERUS_SPLIT_FILE", "track_d_all_but_cptac_external_test.csv")
+            "UTERUS_SPLIT_FILE", "splits/track_d.csv")
 
         # ---- evaluation protocol (paper Methods) ----
         binarize_rule: str = "clinical cutoff TMB >= 10 mut/Mb; median split where no cutoff exists"

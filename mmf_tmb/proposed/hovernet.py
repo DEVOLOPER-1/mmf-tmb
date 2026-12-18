@@ -13,6 +13,7 @@ proportions + 15 per-nucleus polygon contour morphology means).
 from __future__ import annotations
 
 import json
+import os
 import tarfile
 import tempfile
 from collections.abc import Iterable
@@ -24,7 +25,7 @@ import polars as pl
 from mmf_tmb.cohort import patient_key
 from mmf_tmb.splits import to_patient
 
-HOVERNET_DRIVE_FOLDER_ID = "1WBacUFLaej-L_z_nkLyRhuDd3kwkn9d9"
+HOVERNET_DRIVE_FOLDER_ID = os.environ.get("UTERUS_HOVERNET_FOLDER_ID", "")  # see .env.example
 
 HOVERNET_FEATURES: tuple[str, ...] = (
     "hv_prop_neoplastic",
