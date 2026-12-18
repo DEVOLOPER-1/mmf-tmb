@@ -912,7 +912,7 @@ with app.setup:
         def shutdown(self):
             self.pool.shutdown(wait=True)
 
-    # ── (i) tile loading from the Track A store (mmf_tmb/elf_features/tiles.py, MIT) ──────
+    # ── (i) tile loading from the tile store (mmf_tmb/elf_features/tiles.py, MIT) ──────
     def parse_xy(name: str):
         stem = Path(name).stem
         x, y = stem.split("_")[:2]

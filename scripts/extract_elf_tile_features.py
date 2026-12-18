@@ -1,4 +1,4 @@
-"""Extract per-slide patch features for ELF foundation model(s) from the Track A tile store.
+"""Extract per-slide patch features for ELF foundation model(s) from the tile store.
 
 Writes <out-root>/<elf_flag>/<dataset>/h5_files/<slide_key>.h5 (dataset 'features' [N, C]),
 matching ELF's extract_multiple_model_slide_embedding.py layout. GPL-clean: only HF encoders run

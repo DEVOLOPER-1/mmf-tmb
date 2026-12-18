@@ -3,7 +3,7 @@ ELF's inference/preprocess_patch_features (virchow2 2560 -> 1280 reduction happe
 
 patch_dim = width of the h5 'features' we write; slide_dim = width of ELF features_dim, which
 must equal mmf_tmb.proposed.data.BACKBONES[key]. All five FMs are 20X-native (0.5 um/px), which
-matches the Track A tiles (tile256_mpp0.50); ELF's README says "10X" but the encoders themselves
+matches the source tiles (tile256_mpp0.50); ELF's README says "10X" but the encoders themselves
 are 0.5 mpp, so default target_mpp=0.5 (native). Confirm against ELF published embeddings on the
 cluster before the full run.
 """

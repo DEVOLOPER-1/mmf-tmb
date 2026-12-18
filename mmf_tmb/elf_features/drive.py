@@ -3,7 +3,7 @@
 Uses the cached pydata OAuth credentials (~/.config/pydata/pydata_google_credentials.json) — the
 same ones the CAMIL/DTFD notebooks use. Downloads ONE slide's tiles.tar at a time to node-local
 /tmp; the caller prunes after encoding. No persistent NFS tile copy (30 GB home quota). The
-Track A tiles live only on Drive: tile256_mpp0.50_jpg95_tum50/slides/<slide_key>/tiles.tar.
+The source tiles live only on Drive: tile256_mpp0.50_jpg95_tum50/slides/<slide_key>/tiles.tar.
 """
 from __future__ import annotations
 
