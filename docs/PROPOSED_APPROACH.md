@@ -32,8 +32,8 @@ backbone.
 
 HoVer-Net 20-d nuclear features (5 PanNuke cell-type proportions plus 15 polygon contour morphology
 means) are derived solely from H&E nuclear segmentation, so they comply with the H&E-only contract.
-`mmf_tmb/proposed/hovernet.py` and `scripts/assemble_hovernet.py` assemble them from Drive folder
-`1WBacUFLaej-L_z_nkLyRhuDd3kwkn9d9` (`cell_features.csv`, `<barcode>/cell_vec.json`, or
+`mmf_tmb/proposed/hovernet.py` and `scripts/assemble_hovernet.py` assemble them from the Drive folder
+named by `UTERUS_HOVERNET_FOLDER_ID` (`cell_features.csv`, `<barcode>/cell_vec.json`, or
 `<barcode>/json.tar.gz`), drop zero-nuclei or non-finite rows, map IDs to canonical `patient_id`,
 and mean-pool multi-slide patients.
 
@@ -133,7 +133,7 @@ mmf_tmb/nic/            modular optimisers behind Optimizer.run(fitness)
   bilevel.py            stateful alternating mask / hyperparameter cycles
   registry.py           name-to-class lookup
 mmf_tmb/proposed/       data, hovernet, normalize, head, fitness, pipeline, report, stats, explain
-scripts/                extract_elf_tile_features.py, embed_elf.py, assemble_hovernet.py, upload_proposed.py
+scripts/                extract_elf_tile_features.py, embed_elf.py, assemble_hovernet.py
 notebooks/benchmarking/Proposed_ELF_NIC/elf_nic_benchmark.py   thin marimo front end
 ```
 
