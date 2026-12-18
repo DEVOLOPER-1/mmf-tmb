@@ -68,3 +68,7 @@ manifests/30_*
 # local agent orientation: kept on disk, deliberately not pushed
 AGENTS.md
 .hermes/
+
+# build artefacts from pip/uv install .
+build/
+*.egg-info/
