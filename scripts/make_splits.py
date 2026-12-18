@@ -43,7 +43,7 @@ def holdout(records: list[dict], frac: float, rng: random.Random) -> set[str]:
     groups: dict[tuple, list[dict]] = collections.defaultdict(list)
     for r in records:
         groups[strat_key(r)].append(r)
-    for key, group in sorted(groups.items(), key=lambda kv: str(kv[0])):
+    for _, group in sorted(groups.items(), key=lambda kv: str(kv[0])):
         group = sorted(group, key=lambda r: r["patient_id"])
         rng.shuffle(group)
         n = max(1, round(frac * len(group))) if len(group) >= 10 else 0
@@ -57,7 +57,7 @@ def folds(records: list[dict], k: int, rng: random.Random) -> dict[str, int]:
     groups: dict[tuple, list[dict]] = collections.defaultdict(list)
     for r in records:
         groups[strat_key(r)].append(r)
-    for key, group in sorted(groups.items(), key=lambda kv: str(kv[0])):
+    for _, group in sorted(groups.items(), key=lambda kv: str(kv[0])):
         group = sorted(group, key=lambda r: r["patient_id"])
         rng.shuffle(group)
         for i, r in enumerate(group):
