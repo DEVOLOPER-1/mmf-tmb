@@ -34,6 +34,14 @@ Notebooks that import `mmf_tmb` list it in their PEP 723 metadata as
 cloud runners such as molab install the inline dependencies from that block. When something in
 `mmf_tmb/` changes, bump that commit in the notebook headers.
 
+The replication notebooks read the Track D split and the dataset index from `UTERUS_SPLIT_FILE`
+and `UTERUS_INDEX_FILE` when those are set (cluster launchers do this). If they are not set, the
+config cell looks for `splits/track_d.csv` and `manifests/dataset_index.parquet` next to the
+notebook or its parent, and otherwise downloads both from the repository on GitHub at a pinned
+commit into `<work_dir>/repo_files` (molab has no checkout). The Drive authorization cell asks
+for `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` only when no cached credentials
+exist at `~/.config/pydata/pydata_google_credentials.json`.
+
 Batch runs read their config from `$UTERUS_CONFIG` and use `marimo export html` (see the
 runbook in `docs/`). Configuration keys are the ones in `configs/hpc.example.json`:
 
