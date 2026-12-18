@@ -38,7 +38,7 @@
 #
 #   1. authorizes Google Drive once through the marimo UI OAuth cell (pydata-google-auth
 #      compatible cache) and Hugging Face once with a token that has the five gated
-#      pathology repos granted (account `seeker20th` per docs/ELF_MODEL_ACCESS.md),
+#      pathology repos granted (see docs/ELF_MODEL_ACCESS.md),
 #   2. runs a PREFLIGHT before any extraction: GPU + VRAM probe, scratch disk check,
 #      Drive cohort/tile-shard discovery, HF gated-access probe for all 6 repos
 #      (5 tile FMs + luoxd96/ELF), runtime-module compilation, and the first full
@@ -100,16 +100,16 @@
 #      without its Drive copy is re-uploaded only (never re-encoded), and a local
 #      transient patch h5 is reused (no GPU re-encode) when the npy is still missing.
 #
-# Licensing of the embedded bitstrings (zlib + base64, inflated at runtime):
-#   - inference/model.py from lilab-stanford/ELF (GPL-3.0) — embedded VERBATIM; this
-#     notebook therefore effectively inherits GPL-3.0 for the ELF-pooling portion.
-#   - conchv1_5.py from mahmoodlab/TRIDENT (CC-BY-NC-ND-4.0) — embedded VERBATIM except
-#     ONE mechanical import shim: the intra-package relative import
-#     `from ...utils.constants import IMAGENET_MEAN, IMAGENET_STD` is replaced by the
-#     same constants inline (identical numbers) so the file runs outside the TRIDENT
-#     package. No other line is touched. Non-commercial academic use only.
-#   - splits/track_d.csv from DEVOLOPER-1/mmf-tmb (MIT) — embedded VERBATIM so every
-#     account uses the identical frozen Track D scope and role ordering.
+# Third-party code and licences:
+#   - inference/model.py from lilab-stanford/ELF (GPL-3.0 per the upstream README) is fetched at
+#     runtime from commit 6f651813 and checked against its sha256. It is not stored in this
+#     repository, so the repository's MIT licence does not cover it.
+#   - conchv1_5.py from mahmoodlab/TRIDENT is fetched at runtime from commit b4bdd6cf, checked
+#     against its sha256, and given one import shim (the relative import of two constants is
+#     inlined with identical values). The TRIDENT repository declares no licence (GitHub reports
+#     NOASSERTION); check its terms before using the code outside this notebook.
+#   - splits/track_d.csv from DEVOLOPER-1/mmf-tmb (MIT) is embedded so every account uses the
+#     identical frozen Track D scope and role ordering.
 # The five tile-FM weights are gated (UNI / conchv1_5 / Virchow2 CC-BY-NC-ND) and are
 # downloaded from Hugging Face into the session-local HF cache; they are never copied to
 # Drive or redistributed.
@@ -134,6 +134,7 @@ with app.setup:
     import tarfile
     import threading
     import time
+    import urllib.request
     import uuid
     import zlib
     from concurrent.futures import ThreadPoolExecutor
@@ -203,8 +204,8 @@ with app.setup:
     )
 
     # ── (e) pinned replication constants (DEVOLOPER-1/mmf-tmb · docs/ELF_*.md) ─────────────
-    TILE256_FOLDER = "1o6ilJCn20U0XSjMCr50MU5vVvxTF3H4Y"   # tile256_mpp0.50_jpg95_tum50 (mmf_tmb/elf_features/drive.py)
-    PHASE2_FOLDER_ID = "1m9-taasmWh64ZKb8kmONzLTG1QzIQ99Y"  # nature_inspired_project/phase_2 (scripts/upload_elf_embeddings.py)
+    TILE256_FOLDER = os.environ.get("UTERUS_TILE256_FOLDER_ID", "")   # tile256_mpp0.50_jpg95_tum50; see .env.example
+    PHASE2_FOLDER_ID = os.environ.get("UTERUS_PHASE2_FOLDER_ID", "")  # nature_inspired_project/phase_2; see .env.example
     BACKBONES = {"uni": 1024, "conch": 768, "gigapath": 1536, "virchow2": 1280, "h0": 1536}
     FM_ORDER = ["uni", "conch", "gigapath", "virchow2", "h0"]          # = mmf_tmb.proposed.data.BACKBONES order
     SLIDE_DIM_768 = 768    # ELFSlideEncoder.embed_dim — width of the second output (features_768), every FM
@@ -242,135 +243,55 @@ with app.setup:
     }
 
     ELF_REFS = {
-        "elf": "lilab-stanford/ELF inference/model.py (GPL-3.0) — embedded verbatim as a bitstring",
+        "elf": "lilab-stanford/ELF inference/model.py (GPL-3.0) — fetched at runtime, pinned commit, sha256",
         "slide_encoder": "luoxd96/ELF elf_slide_encoder.pth (open/ungated, HF)",
-        "trident_conch": "mahmoodlab/TRIDENT conchv1_5.py (CC-BY-NC-ND-4.0) — embedded verbatim "
-                         "except one documented import shim (relative constants import inlined)",
+        "trident_conch": "mahmoodlab/TRIDENT conchv1_5.py — fetched at runtime, pinned commit, sha256; "
+                         "one documented import shim (relative constants import inlined)",
         "pipeline": "DEVOLOPER-1/mmf-tmb docs/ELF_EMBEDDING_PIPELINE.md + mmf_tmb/elf_features + "
-                    "scripts/{extract_elf_tile_features,elf_h5_to_npy,embed_elf,upload_elf_embeddings}.py",
+                    "scripts/{extract_elf_tile_features,elf_h5_to_npy,embed_elf}.py",
         "transport": "tested molab architecture of TCGA_UCEC_HoverNet_Molab.py (Drive OAuth, thread-local "
                      "Drive v3, shard prefetch, atomic upload, listing-based resume)",
     }
 
-    # ── (f) embedded bitstrings (zlib + base64) — inflated to runtime modules in (m) ──────
+    # ── (f) pinned upstream sources, fetched at runtime and checked by sha256 ─────────────
     def _inflate_b64(b64: str) -> str:
         return zlib.decompress(base64.b64decode("".join(b64.split()))).decode("utf-8")
 
-    ELF_MODEL_PY_B64 = (
-    ""
-    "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"
-    "N9SNhCm/hrt6vPgvn6KOjA=="
-    )
+    # Third-party code is not stored in this repository. Each file comes from a pinned commit.
+    ELF_SOURCE = {
+        "url": ("https://raw.githubusercontent.com/lilab-stanford/ELF/"
+                "6f651813558ef6460ca56edb8b05187cfff3f783/inference/model.py"),
+        "sha256": "b969b66bc18f80e3da6e85bc623f7f6cfa166e5fa48aa0e585d2b859985e30cd",
+    }
+    TRIDENT_SOURCE = {
+        "url": ("https://raw.githubusercontent.com/mahmoodlab/TRIDENT/"
+                "b4bdd6cf6e4e8d310e7be09ba9a291a851fa213c/"
+                "trident/patch_encoder_models/model_zoo/conchv1_5/conchv1_5.py"),
+        "sha256": "011827d12305fd0edc5bda8631b6b5c4a016374e0bbd8cee15f161b8adc41069",
+        "shim_from": "    from ...utils.constants import IMAGENET_MEAN, IMAGENET_STD\n",
+        "shim_to": ("    # [standalone shim] trident.patch_encoder_models.utils.constants inlined "
+                    "(identical values)\n"
+                    "    IMAGENET_MEAN = (0.485, 0.456, 0.406)\n"
+                    "    IMAGENET_STD = (0.229, 0.224, 0.225)\n"),
+        "sha256_after_shim": "0275c34dec9abc5fe4ea82f084f3bd2f53f46648d239feb9d066c0cae40a09f2",
+    }
 
-    TRIDENT_CONCH_PY_B64 = (
-    ""
-    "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"
-    )
+    def fetch_pinned_source(spec: dict) -> str:
+        """Download one pinned upstream file, check its sha256, apply the shim if one is given,
+        and check the result again. Raises if the upstream bytes differ from the pin."""
+        raw = urllib.request.urlopen(spec["url"], timeout=120).read()
+        if hashlib.sha256(raw).hexdigest() != spec["sha256"]:
+            raise RuntimeError(f"sha256 mismatch for {spec['url']}")
+        text = raw.decode("utf-8")
+        if "shim_from" in spec:
+            if text.count(spec["shim_from"]) != 1:
+                raise RuntimeError("TRIDENT shim anchor not found; upstream changed")
+            text = text.replace(spec["shim_from"], spec["shim_to"])
+            if hashlib.sha256(text.encode("utf-8")).hexdigest() != spec["sha256_after_shim"]:
+                raise RuntimeError("sha256 mismatch after the TRIDENT shim")
+        return text
 
+    # Track D split (splits/track_d.csv, MIT), inflated in (n).
     TRACK_D_CSV_B64 = (
     ""
     "eNrNfVlzG0mS5vv+kl0zgRb38QgC4AkQBEGCxwuNXaXulo1KqimpZnb//WZGEKR7lpUNmJHpHjLrbqnNSP8ywu8rfn/5+eXzt5/PX3799Mv3"
@@ -547,7 +468,7 @@ with app.setup:
     _GDRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
     _GDRIVE_WEB_CLIENT = {
         "installed": {
-            "client_id": "262006177488-ka1m0ue4fptfmt9siejdd5lom7p39upa.apps.googleusercontent.com",
+            "client_id": os.environ.get("GDRIVE_CLIENT_ID", ""),
             "client_secret": os.environ.get("GDRIVE_CLIENT_SECRET", ""),  # supplied at runtime; not committed,
             "redirect_uris": ["https://pydata-google-auth.readthedocs.io/en/latest/oauth.html"],
             "auth_uri": "https://accounts.google.com/o/oauth2/auth",
@@ -1167,7 +1088,7 @@ with app.setup:
             return self._model(x)  # uni / gigapath / h0 -> [B, C]
 
     class TridentConchEncoder:
-        """CONCH v1.5 via the embedded TRIDENT conchv1_5 module (author-recommended recipe).
+        """CONCH v1.5 via the TRIDENT conchv1_5 module, fetched at runtime (author-recommended recipe).
 
         ViT-L/16 @ 448 px + attentional pooler → [B, 768]; runs under fp16 autocast with the
         encoder's own eval_transforms (Resize448 BILINEAR + CenterCrop448 + ImageNet norm)."""
@@ -1322,16 +1243,16 @@ with app.setup:
     _RUNTIME_MODULES = {}
 
     def write_runtime_modules(work: Path):
-        """Inflate the bitstrings next to the scratch dir:
-        repos/elf_slide_encoder_model.py (lilab-stanford/ELF inference/model.py, verbatim)
-        repos/trident_conchv1_5.py       (mahmoodlab/TRIDENT conchv1_5.py, verbatim + shim)."""
+        """Fetch the pinned upstream files next to the scratch dir:
+        repos/elf_slide_encoder_model.py (lilab-stanford/ELF inference/model.py at a pinned commit)
+        repos/trident_conchv1_5.py       (mahmoodlab/TRIDENT conchv1_5.py at a pinned commit + shim)."""
         work = Path(work)
         repos = work / "repos"
         repos.mkdir(parents=True, exist_ok=True)
         elf_path = repos / "elf_slide_encoder_model.py"
         conch_path = repos / "trident_conchv1_5.py"
-        elf_path.write_text(_inflate_b64(ELF_MODEL_PY_B64), encoding="utf-8")
-        conch_path.write_text(_inflate_b64(TRIDENT_CONCH_PY_B64), encoding="utf-8")
+        elf_path.write_text(fetch_pinned_source(ELF_SOURCE), encoding="utf-8")
+        conch_path.write_text(fetch_pinned_source(TRIDENT_SOURCE), encoding="utf-8")
         compile(elf_path.read_text(), str(elf_path), "exec")     # fail fast on bad assets
         compile(conch_path.read_text(), str(conch_path), "exec")
         _RUNTIME_MODULES["elf"] = elf_path
@@ -1482,7 +1403,7 @@ def _():
     | component | pinned source | input → output |
     |---|---|---|
     | tile encoders | `MahmoodLab/UNI` · `MahmoodLab/conchv1_5` (TRIDENT conch_v15 recipe) · `prov-gigapath/prov-gigapath` · `paige-ai/Virchow2` · `bioptimus/H-optimus-0` — exact `mmf_tmb/elf_features/{specs,encoders}.py` recipes | `256² patch → [1024 / 768 / 1536 / 2560 / 1536]` |
-    | slide pooling | `luoxd96/ELF elf_slide_encoder.pth` — code embedded verbatim from `lilab-stanford/ELF inference/model.py` (bitstring, GPL-3.0) | one forward → **two** outputs: `features_dim [1, C]` (uni 1024 · conch 768 · gigapath 1536 · virchow2 1280 · h0 1536 = 6,144) and `features_768 [1, 768]` (5 × 768 = 3,840) |
+    | slide pooling | `luoxd96/ELF elf_slide_encoder.pth` — code fetched at runtime from `lilab-stanford/ELF inference/model.py` at a pinned commit (GPL-3.0 upstream) | one forward → **two** outputs: `features_dim [1, C]` (uni 1024 · conch 768 · gigapath 1536 · virchow2 1280 · h0 1536 = 6,144) and `features_768 [1, 768]` (5 × 768 = 3,840) |
     | assembly | `scripts/embed_elf.py` convention | patient mean-pool → TWO parquets: 6,144-d (features_dim) + 3,840-d (features_768), fail-closed |
 
     **Two outputs, one forward** — the ELF slide encoder's forward returns
@@ -1529,8 +1450,7 @@ def _():
                 ),
                 "output_drive_dest": mo.ui.text(
                     value="uterus_tmb_data/nature_inspired_project/phase_2",
-                    label="Destination folder (Drive path, URL, or ID) — the HPC uploader's phase_2 id "
-                          "1m9-taasmWh64ZKb8kmONzLTG1QzIQ99Y works too",
+                    label="Destination folder (Drive path, URL, or ID); the phase_2 folder ID also works",
                 ),
                 "experiment_folder_name": mo.ui.text(
                     value="Proposed_ELF_NIC_TrackD/embeddings",
@@ -1540,7 +1460,7 @@ def _():
                 ),
                 "hf_token": mo.ui.text(
                     value="",
-                    label="Hugging Face token with the 5 gated repos granted (seeker20th). Leave empty to reuse the cached token",
+                    label="Hugging Face token with the 5 gated repos granted. Leave empty to reuse the cached token",
                 ),
                 "gdrive_client_secret": mo.ui.text(
                     value="",
@@ -1744,7 +1664,7 @@ def _(GDRIVE_SECRET_STR, STORAGE):
         _gdrive_scopes = ["https://www.googleapis.com/auth/drive"]
         _gdrive_web_client = {
             "installed": {
-                "client_id": "262006177488-ka1m0ue4fptfmt9siejdd5lom7p39upa.apps.googleusercontent.com",
+                "client_id": os.environ.get("GDRIVE_CLIENT_ID", ""),
                 "client_secret": GDRIVE_SECRET_STR,  # from the settings form (or GDRIVE_CLIENT_SECRET env),
                 "redirect_uris": ["https://pydata-google-auth.readthedocs.io/en/latest/oauth.html"],
                 "auth_uri": "https://accounts.google.com/o/oauth2/auth",
@@ -1820,7 +1740,7 @@ def _(STORAGE, gdrive_code_form, gdrive_creds_path):
 def _(HF_TOKEN_STR):
     # ---- One-time Hugging Face authorization. The five tile encoders live in GATED repos
     # (UNI, conchv1_5, Virchow2 are CC-BY-NC-ND); docs/ELF_MODEL_ACCESS.md verified access
-    # under the `seeker20th` account on 2026-12-12. luoxd96/ELF is open/ungated.
+    # on 2026-12-12. luoxd96/ELF is open/ungated.
     _hf_token_file = Path.home() / ".cache" / "huggingface" / "token"
     _have_env_token = bool(os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"))
     if HF_TOKEN_STR:
@@ -2535,7 +2455,7 @@ def _():
       uni 1024 · conch 768 · gigapath 1536 · virchow2 1280 · h0 1536 = **6,144** columns.
     - **output B** — `elf_patient_embeddings_10x_768.parquet`: `features_768` ensemble,
       5 × 768 = **3,840** columns (`<fm>_0 … <fm>_767` per fm in `FM_ORDER`).
-    - each parquet gets a `<stem>.sha256` sidecar (same convention as `upload_proposed.py`);
+    - each parquet gets a `<stem>.sha256` sidecar (same convention as the cluster uploader);
       `elf_slide_completeness.csv` carries `<fm>` and `<fm>_768` status per slide.
 
     Fail-closed like `embed_elf.py`: a parquet is written only when every patient in scope has
@@ -2694,7 +2614,7 @@ def _(
         pl.DataFrame(data7).write_parquet(PARQUET_PATH_768)
         print(f"{PARQUET_PATH_768.name}: {mat7.shape[0]} patients × {mat7.shape[1]} features "
               f"(3,840-d features_768, FM_ORDER: {FM_ORDER})", flush=True)
-        # ---- sha256 sidecars (same convention as upload_proposed.py: <stem>.sha256) ----
+        # ---- sha256 sidecars (same convention as the cluster uploader: <stem>.sha256) ----
         for _p in (PARQUET_PATH, PARQUET_PATH_768):
             _pf = Path(_p)
             _pf.with_suffix(".sha256").write_text(f"{sha256_file(_pf)}  {_pf.name}\n")
@@ -2816,7 +2736,7 @@ def _():
       0/1/2 of 3). Every account still sees the global done-set, so an over-provisioned or
       restarted account simply finds fewer pending slides; overlapping shards are safe.
     - **Weights & licenses** — the five tile-FM repos are gated (UNI, conchv1_5, Virchow2 are
-      CC-BY-NC-ND-4.0); a token with granted access (account `seeker20th` per
+      CC-BY-NC-ND-4.0); a token with granted access (see
       `docs/ELF_MODEL_ACCESS.md`) must be pasted in the form. ~17.3 GB of weights download
       once per session into the session-local HF cache; they are **never** copied to Drive
       (license). ELF's pooling code is GPL-3.0 and embedded verbatim; TRIDENT's conch file is
