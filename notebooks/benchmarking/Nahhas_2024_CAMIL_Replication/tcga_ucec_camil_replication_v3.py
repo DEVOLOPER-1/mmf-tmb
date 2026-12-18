@@ -946,6 +946,37 @@ def _(settings):
     SLIDE_LIMIT = int(S["slide_limit"]) or (int(os.environ["UTERUS_SLIDE_LIMIT"])
                                             if os.environ.get("UTERUS_SLIDE_LIMIT") else None)
     CFG = CamilConfig(n_splits=int(S["n_splits"]), fov_mode=FOV_MODE)
+
+    # ---- Track D split + dataset index ----
+    # Prefer the environment (cluster launchers), then a checkout of the repository, then a pinned
+    # copy from the repository on GitHub (molab has no checkout). Both environment variables are set
+    # so the cohort cells read the same files, and CFG.split_file points at the resolved path.
+    _REPO_RAW = "https://raw.githubusercontent.com/DEVOLOPER-1/mmf-tmb/99b0e07f5d897e0b93f6b10b6732d8840626a010"
+    _REPO_FILES = WORK / "repo_files"
+    _REPO_FILES.mkdir(parents=True, exist_ok=True)
+
+    def _resolve_repo_file(_env_var: str, _rel: str) -> Path:
+        _cands = []
+        if os.environ.get(_env_var):
+            _cands.append(Path(os.environ[_env_var]).expanduser())
+        _cands += [Path(_rel), WORK.parent.parent / _rel, WORK.parent / _rel]
+        for _c in _cands:
+            if _c.is_file():
+                return _c
+        _dst = _REPO_FILES / Path(_rel).name
+        if not _dst.is_file():
+            print(f"downloading {_rel} from the repository ...", flush=True)
+            urllib.request.urlretrieve(f"{_REPO_RAW}/{_rel}", _dst)
+        return _dst
+
+    SPLIT_PATH = _resolve_repo_file("UTERUS_SPLIT_FILE", "splits/track_d.csv")
+    INDEX_PATH = _resolve_repo_file("UTERUS_INDEX_FILE", "manifests/dataset_index.parquet")
+    os.environ["UTERUS_SPLIT_FILE"] = str(SPLIT_PATH)
+    os.environ["UTERUS_INDEX_FILE"] = str(INDEX_PATH)
+    from dataclasses import replace as _replace
+
+    CFG = _replace(CFG, split_file=str(SPLIT_PATH))
+    print(f"split: {SPLIT_PATH} | index: {INDEX_PATH}", flush=True)
     DO = {k[3:]: v for k, v in S.items() if k.startswith("do_")}
     # Step A embeddings condition from the form: "reuse" (default) | "overwrite" | "skip"
     FEATURES_MODE = str(S.get("features_mode", "reuse")).split(" ")[0]
@@ -995,21 +1026,25 @@ def gdrive_auth():
     _GDRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
     # Credentials are read from the environment. They were previously hardcoded here, which put
     # a live OAuth client id and secret in git history and got the push rejected by GitHub.
-    _oauth_cid = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
-    _oauth_secret = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
-    if not (_oauth_cid and _oauth_secret):
-        raise RuntimeError(
-            "Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET before running this cell."
-        )
-    _GDRIVE_WEB_CLIENT = {
-        "installed": {
-            "client_id": _oauth_cid,
-            "client_secret": _oauth_secret,
-            "redirect_uris": ["https://pydata-google-auth.readthedocs.io/en/latest/oauth.html"],
-            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
-            "token_uri": "https://oauth2.googleapis.com/token",
+    # Only a first-time authorization needs the OAuth client; cached credentials refresh on their own.
+    _GDRIVE_WEB_CLIENT = None
+    if not os.path.isfile(gdrive_creds_path):
+        _oauth_cid = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
+        _oauth_secret = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
+        if not (_oauth_cid and _oauth_secret):
+            raise RuntimeError(
+                "Drive credentials are not cached. Set GOOGLE_OAUTH_CLIENT_ID and "
+                "GOOGLE_OAUTH_CLIENT_SECRET (e.g. in .env) to run the one-time authorization."
+            )
+        _GDRIVE_WEB_CLIENT = {
+            "installed": {
+                "client_id": _oauth_cid,
+                "client_secret": _oauth_secret,
+                "redirect_uris": ["https://pydata-google-auth.readthedocs.io/en/latest/oauth.html"],
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+            }
         }
-    }
     # Persistent notebook-owned dict: keeps the OAuth flow (PKCE verifier) stable across re-runs
     _holder = DRIVE_TLS.__dict__
 
