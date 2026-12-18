@@ -8,8 +8,13 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from mmf_tmb.elf_features.io import elf_dir_to_npy, read_elf_features_dim, write_patch_h5
-from mmf_tmb.elf_features.specs import FM_SPECS
+from mmf_tmb.elf_features.io import (
+    elf_dir_to_npy,
+    read_elf_features_dim,
+    verify_elf_checkpoint,
+    write_patch_h5,
+)
+from mmf_tmb.elf_features.specs import ELF_SLIDE_ENCODER_BYTES, ELF_SLIDE_ENCODER_SHA256, FM_SPECS
 from mmf_tmb.elf_features.tiles import (
     iter_slide_tiles,
     parse_xy,
@@ -123,3 +128,44 @@ def test_stitch_2x2_to_256um_handles_40x_level0_stride_512():
     assert coords == [(0, 0), (0, 1024), (1024, 0), (1024, 1024)]
     # All 4 quadrants filled with intensity 40 (not 75% white background 255).
     assert all(float(arr.mean()) < 60.0 for arr in stitched)
+
+
+def test_verify_elf_checkpoint_rejects_wrong_file(tmp_path):
+    wrong = tmp_path / "elf_slide_encoder.pth"
+    wrong.write_bytes(b"not the released weights")
+    with pytest.raises(ValueError, match="sha256 mismatch"):
+        verify_elf_checkpoint(wrong)
+
+
+def test_verify_elf_checkpoint_rejects_missing_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        verify_elf_checkpoint(tmp_path / "absent.pth")
+
+
+def test_verify_elf_checkpoint_accepts_pinned_bytes(tmp_path):
+    import hashlib
+
+    payload = b"stand-in bytes"
+    good = tmp_path / "ok.pth"
+    good.write_bytes(payload)
+    digest = hashlib.sha256(payload).hexdigest()
+    assert verify_elf_checkpoint(good, expected_sha256=digest) == digest
+
+
+def test_pinned_elf_checkpoint_identity():
+    assert len(ELF_SLIDE_ENCODER_SHA256) == 64
+    assert int(ELF_SLIDE_ENCODER_SHA256, 16) > 0
+    assert ELF_SLIDE_ENCODER_BYTES == 621629
+
+
+def test_real_elf_checkpoint_if_cached():
+    """Runs only where the released weights are in the local HF cache."""
+    import os
+    from pathlib import Path as _P
+
+    root = _P(os.environ.get("HF_HUB_CACHE", _P.home() / ".cache/huggingface/hub"))
+    cache = root / "models--luoxd96--ELF" / "snapshots"
+    hits = list(cache.glob("*/elf_slide_encoder.pth")) if cache.is_dir() else []
+    if not hits:
+        pytest.skip("released ELF checkpoint not in the local HF cache")
+    assert verify_elf_checkpoint(hits[0]) == ELF_SLIDE_ENCODER_SHA256

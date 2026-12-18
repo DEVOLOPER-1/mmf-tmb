@@ -63,3 +63,11 @@ FM_SPECS: dict[str, FMSpec] = {
         "dynamic_img_size=False); ToTensor + Normalize(H0 mean/std); model(x) -> [B,1536]; 0.5 mpp",
     ),
 }
+
+
+# Pretrained ELF slide encoder (luoxd96/ELF, GPL-3.0 weights). Every loader that touches this file
+# must verify it against the pin below before use. Verified 2026-12-18 against the HF file.
+ELF_SLIDE_ENCODER_REPO = "luoxd96/ELF"
+ELF_SLIDE_ENCODER_FILE = "elf_slide_encoder.pth"
+ELF_SLIDE_ENCODER_BYTES = 621629
+ELF_SLIDE_ENCODER_SHA256 = "84464b4c83834f4b82df8e12b569c51af77e52a3d5010b8b4e2310431d5da23d"

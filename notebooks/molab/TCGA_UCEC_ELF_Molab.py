@@ -211,6 +211,9 @@ with app.setup:
     ELF_FLAG = {"uni": "uni", "conch": "conch_v1_5", "gigapath": "gigapath",
                 "virchow2": "virchow2", "h0": "h0"}                    # our key → ELF --fm flag / h5 folder
     ROLE_PRIORITY = {"development": 0, "validation": 1, "external_test": 2}
+    # Pretrained ELF slide encoder (luoxd96/ELF). Every run must load this exact file; a mismatch aborts.
+    ELF_SLIDE_ENCODER_SHA256 = "84464b4c83834f4b82df8e12b569c51af77e52a3d5010b8b4e2310431d5da23d"
+    ELF_SLIDE_ENCODER_BYTES = 621629
     NATIVE_MPP = 0.5
 
     _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -1063,6 +1066,21 @@ with app.setup:
                 h.update(chunk)
         return h.hexdigest()
 
+    def verified_elf_checkpoint() -> Path:
+        """Download luoxd96/ELF elf_slide_encoder.pth and fail unless it is the pinned file.
+
+        A random or wrong checkpoint still loads and returns plausible vectors, so the check runs
+        before any pooling, in every cell that reads the weights."""
+        ckpt = Path(hf_hub_download("luoxd96/ELF", "elf_slide_encoder.pth"))
+        size = ckpt.stat().st_size
+        digest = sha256_file(ckpt)
+        if size != ELF_SLIDE_ENCODER_BYTES or digest != ELF_SLIDE_ENCODER_SHA256:
+            raise RuntimeError(
+                f"ELF slide-encoder checkpoint mismatch: {size} B sha256 {digest}; "
+                f"expected {ELF_SLIDE_ENCODER_BYTES} B sha256 {ELF_SLIDE_ENCODER_SHA256}"
+            )
+        return ckpt
+
     # ── (k) tile-encoder adapters (mmf_tmb/elf_features/encoders.py recipes) ──────────────
     class TimmEncoder:
         """UNI, Prov-GigaPath, Virchow2, H-optimus-0 via timm hf-hub loaders (fp16 on GPU)."""
@@ -1343,7 +1361,7 @@ with app.setup:
 
     def load_elf_slide_encoder(device):
         """luoxd96/ELF elf_slide_encoder.pth → interpolate → LayerNorm → 8-head gated ABMIL."""
-        ckpt = hf_hub_download("luoxd96/ELF", "elf_slide_encoder.pth")
+        ckpt = verified_elf_checkpoint()
         elf_mod = load_runtime_modules()["elf"]
         return elf_mod.load_encoder(ckpt, device=device), elf_mod
 
@@ -2052,11 +2070,11 @@ def _(
                     continue
             print(f"[3] HF OK: {_repo} ({_fm}) — {_probe_name} fetched", flush=True)
         try:
-            _elf_ckpt = hf_hub_download("luoxd96/ELF", "elf_slide_encoder.pth")
-            print(f"[3] HF OK: luoxd96/ELF — elf_slide_encoder.pth "
-                  f"({Path(_elf_ckpt).stat().st_size / 1e3:.0f} kB)", flush=True)
+            _elf_ckpt = verified_elf_checkpoint()
+            print(f"[3] ELF slide encoder verified: luoxd96/ELF elf_slide_encoder.pth "
+                  f"({_elf_ckpt.stat().st_size} B, sha256 {ELF_SLIDE_ENCODER_SHA256[:16]}...)", flush=True)
         except Exception as _e:
-            _problems.append(f"ELF slide-encoder checkpoint download failed: {type(_e).__name__}: {_e}")
+            _problems.append(f"ELF slide-encoder checkpoint not verified: {type(_e).__name__}: {_e}")
 
     # 4 · GPU
     if DEVICE_STR != "cuda":
@@ -2182,9 +2200,7 @@ def _(
             print(f"  encoder {_fm:<9s} loaded in {time.time() - _t:5.1f}s "
                   f"({FM_SPECS[_fm]['recipe']})", flush=True)
         _ELF["mod"] = mods["elf"]
-        _ELF["model"] = mods["elf"].load_encoder(
-            hf_hub_download("luoxd96/ELF", "elf_slide_encoder.pth"), device=DEVICE_STR
-        )
+        _ELF["model"] = mods["elf"].load_encoder(verified_elf_checkpoint(), device=DEVICE_STR)
         print(f"  ELF slide encoder loaded (interpolate → LayerNorm → 8-head ABMIL)", flush=True)
         # self-test: one synthetic batch per model, assert the exact patch width
         for _fm in FMS:
@@ -2202,6 +2218,7 @@ def _(
               flush=True)
 
     def _log_line(record):
+        record = {**record, "elf_slide_sha256": ELF_SLIDE_ENCODER_SHA256}
         with _LOG_LOCK:
             with open(LOG_PATH, "a") as fh:
                 fh.write(json.dumps(record) + "\n")
