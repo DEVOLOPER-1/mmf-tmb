@@ -41,6 +41,15 @@ configs/local.json
 scripts/*.sbatch
 scripts/*.sh
 scripts/embed_dashboard.py
+scripts/elf_dashboard.py
+scripts/proposed_dashboard.py
+scripts/dtfd_dashboard.py
+scripts/stage_elf_tiles.py
+scripts/sync_elf_store.py
+scripts/upload_dtfd_clam.py
+scripts/upload_dtfd_folds.py
+scripts/upload_elf_embeddings.py
+scripts/upload_proposed.py
 docs/HPC_RUNBOOK.md
 docs/processed_README.md
 

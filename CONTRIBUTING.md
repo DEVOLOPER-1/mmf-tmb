@@ -66,8 +66,9 @@ Slides, tiles, matrices, checkpoints, `configs/hpc.json`, or anything from `uter
 `.gitignore` covers the obvious extensions. If you find yourself using `git add -f`, the file
 belongs on Drive. The one tracked data-shaped file is `manifests/dataset_index.parquet`; leave it.
 
-HPC orchestration (`scripts/*.sbatch`, `scripts/*.sh`, the dashboard) and cluster runbooks are
-untracked on purpose. They stay on disk for the cluster but are not part of the replication.
+HPC orchestration (`scripts/*.sbatch`, `scripts/*.sh`), the live dashboards, the Drive staging and
+upload helpers, and cluster runbooks are untracked on purpose (see `.gitignore`). They stay on disk for
+the cluster but are not part of the replication.
 
 The Drive folders are the data bus: `cohort_manifests/` is read-only input, `processed/` is output.
 Neither is versioned, so record what produced a result in the notebook config and the commit message.

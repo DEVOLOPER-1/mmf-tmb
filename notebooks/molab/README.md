@@ -7,7 +7,7 @@ shared Google Drive feature store.
 ## TCGA_UCEC_ELF_Molab.py
 
 The ELF five-foundation-model slide-embedding stage (`mmf_tmb/elf_features` +
-`scripts/{extract_elf_tile_features,elf_h5_to_npy,embed_elf,upload_elf_embeddings}.py`) ported to
+`scripts/{extract_elf_tile_features,elf_h5_to_npy,embed_elf}.py`) ported to
 the tested Molab transport: marimo-UI Drive OAuth, thread-local Drive v3 helpers, shard prefetch,
 atomic write then immediate upload, listing-based resume. Semantics match the HPC stage: same FM
 recipes, same 10x 2x2 stitching, same patch-h5 / slide_npy layout, same BACKBONES order and widths
@@ -23,7 +23,7 @@ Outputs land at the same Drive path the HPC uploader writes:
 A slide/fm is done once its pooled npy exists on Drive. The notebook enforces this at three
 layers: a full startup listing, a re-list every `resume_check_every_n` slides, and a fresh
 per-(slide, fm) Drive probe immediately before each GPU pass. The HPC side's done-check is local
-(`/tmp/elf_store`), so `scripts/sync_elf_store.py` (run periodically inside the live HPC job by
+(`/tmp/elf_store`), so a cluster sync helper (not in this repository; run periodically inside the live HPC job by
 `scripts/elf_store_sync_loop.sh`) pulls the shared Drive npy into that store, making the HPC
 extract skip the Molab account's finished work. Set `role_order=external-first` on the Molab
 account so it takes the CPTAC tail while the HPC chain works development-first from the head;

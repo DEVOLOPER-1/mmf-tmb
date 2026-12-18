@@ -24,7 +24,7 @@ have more than one slide. Counts are checked against `manifests/dataset_index.pa
 The launcher `scripts/run_embed_elf.sbatch` runs these stages on one GPU node (gpu1), in
 resumable sub-batches of `SUB=20` slides:
 
-1. **Stage tiles.** `scripts/stage_elf_tiles.py` downloads each slide's `tiles.tar` from the
+1. **Stage tiles.** A cluster helper (not in this repository) downloads each slide's `tiles.tar` from the
    source Drive folder into a node-local cache (`/tmp/elf_tiles`). Resumable; 8 I/O workers
    (`STAGE_WORKERS`), independent of the single-GPU extraction.
 2. **Extract tile features.** `scripts/extract_elf_tile_features.py --fm all` keeps all five FM
@@ -35,7 +35,7 @@ resumable sub-batches of `SUB=20` slides:
    slide vector. Writes one slide h5 per slide per FM.
 4. **Convert.** `scripts/elf_h5_to_npy.py` reads the ELF slide h5 (`features_dim`) and writes the
    per-slide `.npy` you see in this folder. Skips slides already converted.
-5. **Upload + prune.** `scripts/upload_elf_embeddings.py` pushes the new `.npy` to this Drive
+5. **Upload + prune.** A cluster helper (not in this repository) pushes the new `.npy` to this Drive
    folder (size-dedup, resumable). The patch h5 and slide h5 are then pruned from node-local disk;
    the `.npy` store is the durable output.
 
@@ -52,14 +52,10 @@ and the run resumable across jobs.
 | `mmf_tmb/elf_features/tiles.py` | Tile collection from `tiles.tar`, 10x 2x2 stitching, per-FM transforms. |
 | `mmf_tmb/elf_features/io.py` | `write_patch_h5`, `read_elf_features_dim`, `elf_dir_to_npy` (h5 → npy). |
 | `mmf_tmb/elf_features/drive.py` | Drive download helpers for staging. |
-| `scripts/stage_elf_tiles.py` | Resumable parallel tile staging. |
 | `scripts/extract_elf_tile_features.py` | Tile encoding, `--fm all` resident mode, `--store-dir` skip logic. |
 | `scripts/elf_h5_to_npy.py` | ELF slide h5 → per-slide `.npy`. |
 | `scripts/embed_elf.py` | Assemble per-slide vectors into the patient-level parquet. |
-| `scripts/upload_elf_embeddings.py` | Upload per-slide `.npy` to this Drive folder. |
-| `scripts/upload_proposed.py` | Upload the patient parquet + benchmark run artifacts. |
 | `scripts/run_embed_elf.sbatch` | The Slurm launcher orchestrating the sub-batch loop. |
-| `scripts/elf_dashboard.py` | Live progress page (pooled npy headline, in-flight h5). |
 | `mmf_tmb/proposed/data.py` | `BACKBONES` widths, log-TMB target, joins embeddings to the Track D split. |
 | `mmf_tmb/proposed/pipeline.py` | The MLP head + per-fold training/evaluation. |
 | `mmf_tmb/nic/` | Nature-inspired optimizers (GWO, GSK, ACO, GA, WOA, PSO, random search). |
@@ -117,7 +113,7 @@ blocks in `BACKBONES` order (uni, conch, gigapath, virchow2, h0):
   `h0_0 … h0_1535`).
 - 1024 + 768 + 1536 + 1280 + 1536 = **6,144**. With HoVer-Net appended: 6,164 (`hv_*` columns).
 - Fails closed if any labelled Track D patient lacks any backbone.
-- Written to `work/elf/elf_patient_embeddings_10x.parquet` and uploaded by `upload_proposed.py`.
+- Written to `work/elf/elf_patient_embeddings_10x.parquet` and uploaded by a cluster helper (not in this repository).
 
 The model target is `y = log10(TMB + 1e-3)`; the inverse is `max(0, 10**y - 1e-3)`. The fixed
 clinical TMB-high cutoff is 10 mut/Mb (never tuned).
@@ -214,5 +210,5 @@ derive completeness from the files on disk.
   `elf_slide` (transient slide h5), `elf_store` (durable per-slide npy, mirrored here).
 - Drive: `phase_2/Proposed_ELF_NIC_TrackD/embeddings/slide_npy/<fm>/` (this folder) for per-slide
   vectors; the patient parquet and benchmark artifacts land in `Proposed_ELF_NIC_TrackD` at the end.
-- Progress: `scripts/elf_dashboard.py` over a Cloudflare tunnel; the headline counts cumulative
+- Progress: a cluster dashboard (not in this repository) served over a Cloudflare tunnel; the headline counts cumulative
   pooled npy (min across the five FMs), with patch h5 shown separately as in-flight.
