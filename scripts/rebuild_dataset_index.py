@@ -172,11 +172,7 @@ def pancan_labels() -> dict[str, dict]:
             labels[pid] = {"cohort": cohort, "tmb": float(with_tmb[chosen]["TMB_NONSYNONYMOUS"]),
                            "tmb_estimator": "tcga_pancan_atlas_2018(TMB_NONSYNONYMOUS)",
                            "tmb_sample_id": chosen,
-                           "msi_mantis": with_tmb[chosen].get("MSI_SCORE_MANTIS") or None,
-                           "msi_sensor": with_tmb[chosen].get("MSI_SENSOR_SCORE") or None,
-                           "subtype": pat[pid].get("SUBTYPE"),
-                           "os_months": pat[pid].get("OS_MONTHS"),
-                           "os_status": pat[pid].get("OS_STATUS")}
+                           "subtype": pat[pid].get("SUBTYPE")}
     return labels
 
 
@@ -223,8 +219,7 @@ def gdc_counts(files: dict[tuple[str, str], str], workers: int = 6) -> dict[str,
 
 def recount_label(ns: int, estimator: str, cohort: str) -> dict:
     return {"cohort": cohort, "tmb": round(ns / TERRITORY_MB, 3), "tmb_estimator": estimator,
-            "tmb_sample_id": None, "msi_mantis": None, "msi_sensor": None, "subtype": None,
-            "os_months": None, "os_status": None}
+            "tmb_sample_id": None, "subtype": None}
 
 
 # ---------------------------------------------------------------- build
@@ -274,9 +269,7 @@ def build(metas: list[dict], labels: dict[str, dict]):
             "pipeline_version": ";".join(sorted({g["pipeline_version"] or "?" for g in grp})),
             "tmb": lab.get("tmb"), "tmb_unit": "mut/Mb" if lab else None,
             "tmb_estimator": lab.get("tmb_estimator"), "tmb_sample_id": lab.get("tmb_sample_id"),
-            "subtype": lab.get("subtype"), "msi_mantis": lab.get("msi_mantis"),
-            "msi_sensor": lab.get("msi_sensor"), "os_months": lab.get("os_months"),
-            "os_status": lab.get("os_status"),
+            "subtype": lab.get("subtype"),
         })
 
     # infer_schema_length=None: the first rows can be all-null (reject_rate, mpp), and the
