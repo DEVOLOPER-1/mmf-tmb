@@ -156,7 +156,7 @@ with app.setup:
         # Shared partition for every model in the project (docs/EVALUATION_PROTOCOL.md). The
         # splitter above still runs, then its fold files are rewritten from this file.
         split_file: str = os.environ.get(
-            "UTERUS_SPLIT_FILE", "track_d_all_but_cptac_external_test.csv")
+            "UTERUS_SPLIT_FILE", "splits/track_d.csv")
         model_selection: str = "per fold, keep the epoch with the best TEST AUC (main1.py:187)"
 
         # ---- our adaptation (documented, not from the paper) ----
