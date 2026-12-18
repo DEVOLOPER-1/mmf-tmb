@@ -29,6 +29,11 @@ UTERUS_HEADLESS=1 python notebooks/proposed_protocol_v1.py \
 The same options are available to `marimo run notebooks/proposed_protocol_v1.py -- ...`.
 Without a HoVer-Net path the runner selects the ELF-only five-block mode.
 
+Notebooks that import `mmf_tmb` list it in their PEP 723 metadata as
+`mmf-tmb @ git+https://github.com/DEVOLOPER-1/mmf-tmb@<commit>`. The package is not on PyPI;
+cloud runners such as molab install the inline dependencies from that block. When something in
+`mmf_tmb/` changes, bump that commit in the notebook headers.
+
 Batch runs read their config from `$UTERUS_CONFIG` and use `marimo export html` (see the
 runbook in `docs/`). Configuration keys are the ones in `configs/hpc.example.json`:
 

@@ -34,6 +34,15 @@ proposed = ["torch>=2.1", "scikit-learn>=1.4", "scipy>=1.11", "matplotlib>=3.8",
 # separately on the cluster: pip install git+https://github.com/mahmoodlab/TRIDENT
 elf = ["timm>=1.0", "transformers>=4.40", "torchvision>=0.17", "h5py>=3.10"]
 
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+# The repository root also holds notebooks/, scripts/, configs/, manifests/ and splits/, which are
+# not part of the distribution package.
+[tool.setuptools.packages.find]
+include = ["mmf_tmb*"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py311"
