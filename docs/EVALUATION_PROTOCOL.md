@@ -1,7 +1,7 @@
 # Evaluation protocol: one split, one metric set, many models
 
 Status: v1, 2026-12-06. Applies to every model in `notebooks/benchmarking/` and to the proposed
-approach. Split assignments: `processed/splits/track_d_all_but_cptac_external_test.csv`.
+approach. Split assignments: `splits/track_d.csv`.
 Implementation: `mmf_tmb/evaluation.py`. Split rules: `SPLIT_PROTOCOL.md`.
 
 ## 1. The rule
@@ -121,13 +121,13 @@ the shared scorer produces the table:
 ```
 python -m mmf_tmb.evaluation \
   --preds runs/camil/patient_preds.csv \
-  --splits track_d_all_but_cptac_external_test.csv \
+  --splits splits/track_d.csv \
   --role external_test --out runs/camil/metrics_external.json
 
 # per fold, for the mean and standard deviation across the development set
 for k in 0 1 2 3 4; do
   python -m mmf_tmb.evaluation --preds runs/camil/patient_preds.csv \
-    --splits track_d_all_but_cptac_external_test.csv --fold "$k" --out runs/camil/metrics_fold$k.json
+    --splits splits/track_d.csv --fold "$k" --out runs/camil/metrics_fold$k.json
 done
 ```
 
