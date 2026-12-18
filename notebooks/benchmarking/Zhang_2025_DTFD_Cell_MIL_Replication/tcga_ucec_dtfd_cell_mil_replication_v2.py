@@ -1771,7 +1771,7 @@ def _(
         _bc2, _job2 = _job_items[_j]
         _prefetch[_bc2] = _io_pool.submit(_prefetch_shard, _bc2, _job2["PATIENT_ID"])
 
-    for _i, (_barcode, _job) in enumerate(tqdm(_job_items, desc="Step A: tiles.tar -> Macenko tile JPEGs", unit="slide")):
+    for _i, (_barcode, _job) in enumerate(tqdm(_job_items, desc="Step A: materialize tiles (reuse Drive zip | Macenko from tiles.tar)", unit="slide")):
         _pid = _job["PATIENT_ID"]
         pdir = tiles_root / _pid
         _fut = _prefetch.pop(_barcode, None)
@@ -1802,6 +1802,7 @@ def _(
                     _fut.result()
                 except Exception:
                     pass
+            _computed = False
             if not any(pdir.glob(f"{_barcode}_*.jpg")):
                 # Shard dirs are keyed by SLIDE KEY (_ensure_shard_files downloads to
                 # _SHARD/bc). For CPTAC, pid (C3L-XXXXX) != bc (CPTAC-UCEC__pid__slide),
@@ -1829,6 +1830,7 @@ def _(
                 if n_w == 0:
                     raise ValueError("0 tiles survived normalization")
                 _log(f"{_pid}: {n_w} normalized tiles")
+                _computed = True
 
             marker.write_text("ok")
             if MODEL_VARIANT == "image_only":
@@ -1839,8 +1841,9 @@ def _(
                 _bc2, _job2 = _job_items[_j]
                 if _bc2 not in _prefetch:
                     _prefetch[_bc2] = _io_pool.submit(_prefetch_shard, _bc2, _job2["PATIENT_ID"])
-            if MODEL_VARIANT != "image_only":
-                # cache to Drive as a single zip (background)
+            if MODEL_VARIANT != "image_only" and _computed:
+                # cache to Drive as a single zip (background). Skipped when the tiles came from an
+                # existing Drive zip or a previous patient directory: the zip is already there.
                 # unique LOCAL zip per slide: slides of one patient share pdir and the remote
                 # name, but a shared local path let concurrent zip threads tear each other's file
                 local_zip_out = _SHARD / f"{_pid}__{_barcode}_tiles.zip"
