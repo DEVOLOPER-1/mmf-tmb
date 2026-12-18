@@ -723,7 +723,7 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
        tensorboard missing) and `calculatemetrics.CalculateMetrics` (not shipped in the
        repo) replaced by a stub writing the same `.probas` format.
     2. main1.py: the hard-coded cell-feature CSV path
-       ('/home/hanjy/DTFD/STAD/MSI/TCGA-STAD-MSI-CELL.csv') read from the
+       (the author's machine path, '/home/<user>/DTFD/STAD/MSI/TCGA-STAD-MSI-CELL.csv') read from the
        DTFD_CELL_CSV environment variable; TCGA-STAD/COAD barcode-prefix slicing
        (i[0:8] / i[0:60]) replaced by exact patient-ID lookup.
     3. main1.py: adds --seed / --model_variant argparse flags (defaults identical to
@@ -759,9 +759,11 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
             "predictionsReport = _cms.predictionsReport\n",
         )
         # (2a) cell-feature CSV from env
-        txt = txt.replace(
-            "cnv_feature = pd.read_csv('/home/hanjy/DTFD/STAD/MSI/TCGA-STAD-MSI-CELL.csv')",
-            "cnv_feature = pd.read_csv(os.environ.get('DTFD_CELL_CSV', 'cell_features.csv'))",
+        # the upstream file names the author's machine path; match any directory
+        txt = _re.sub(
+            r"pd\.read_csv\('/home/[^']*TCGA-STAD-MSI-CELL\.csv'\)",
+            "pd.read_csv(os.environ.get('DTFD_CELL_CSV', 'cell_features.csv'))",
+            txt,
         )
         # (2b) exact patient match instead of STAD/COAD barcode prefixes
         txt = txt.replace(
@@ -2202,7 +2204,7 @@ def _(CFG, DO, MODEL_VARIANT, cell_csv, data_dir, dtfd_dir, out_dtfd):
             "--K", str(CFG.K),
             "--model_variant", MODEL_VARIANT,
             "--log_dir", str(out_dtfd),
-            "--Feature_extraction_weight", "/nfs/slurm/scratch/zewgp008/dtfd_feat/",
+            "--Feature_extraction_weight", os.environ.get("DTFD_FEATURE_WEIGHTS", "dtfd_feat/"),
             "--model_results", str(out_dtfd / "model_results"),
         ],
         cwd=dtfd_dir,
@@ -2559,7 +2561,7 @@ def _(CFG, WORK, tiles_root, dtfd_dir, cell_csv, MODEL_VARIANT, remote_features_
          "--total_instance", str(CFG.total_instance), "--numGroup_test", "1",
          "--total_instance_test", "4", "--num_MeanInference", str(CFG.num_MeanInference),
          "--K", "1", "--model_variant", MODEL_VARIANT,
-         "--Feature_extraction_weight", "/nfs/slurm/scratch/zewgp008/dtfd_feat/",
+         "--Feature_extraction_weight", os.environ.get("DTFD_FEATURE_WEIGHTS", "dtfd_feat/"),
          "--log_dir", str(_final), "--model_results", str(_results)],
         cwd=dtfd_dir, timeout=None,
         extra_env={"PYTHONPATH": str(dtfd_dir), "DTFD_CELL_CSV": str(cell_csv)})
