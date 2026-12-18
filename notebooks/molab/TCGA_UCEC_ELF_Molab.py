@@ -51,28 +51,43 @@
 #      (default FOV=10x, dataset track_d_10x — matches upstream ELF pretraining),
 #   5. encodes the slide's patches through each pending foundation model, with all
 #      encoders resident on the GPU (fp16; ~7 GB — recipes pinned per HF model cards),
-#   6. pools each slide's patch features into one slide vector through the pretrained
-#      ELF slide encoder (luoxd96/ELF `elf_slide_encoder.pth`): interpolate → LayerNorm
-#      → 8-head gated ABMIL (features_dim [1, C]), with Virchow2's 2560-d patch features
-#      reduced 2560 → 1280 exactly as ELF's preprocess_patch_features does,
-#   7. checkpoints slide_npy/<fm>/<SLIDE_FOLDER>.npy to Drive IMMEDIATELY (atomic local
-#      write → resumable update-in-place upload) and prunes the transient patch h5,
-#   8. assembles the patient-level parquet (embed_elf.py convention): one row per
-#      patient, `patient_id` + 6,144 features named <fm>_<i> in BACKBONES order
-#      (uni 1024 · conch 768 · gigapath 1536 · virchow2 1280 · h0 1536), fail-closed.
+#   6. pools each slide's patch features through the pretrained ELF slide encoder
+#      (luoxd96/ELF `elf_slide_encoder.pth`): interpolate → LayerNorm → 8-head gated
+#      ABMIL, with Virchow2's 2560-d patch features reduced 2560 → 1280 exactly as
+#      ELF's preprocess_patch_features does. ONE forward returns BOTH slide outputs:
+#        features_dim  [1, C]   attention-weighted mean in the native FM space
+#                               (C = uni 1024 · conch 768 · gigapath 1536 · virchow2 1280 · h0 1536)
+#        features_768  [1, 768] the same attention pooled in the interpolated 768-d space
+#   7. checkpoints BOTH slide npy to Drive IMMEDIATELY (atomic local write → resumable
+#      update-in-place upload) and prunes the transient patch h5:
+#        slide_npy/<fm>/<SLIDE_FOLDER>.npy       features_dim  (native width)
+#        slide_npy_768/<fm>/<SLIDE_FOLDER>.npy   features_768 (768-d)
+#   8. assembles the two patient-level parquets (embed_elf.py convention): one row per
+#      patient, `patient_id` + <fm>_<i> columns in BACKBONES order, fail-closed:
+#        elf_patient_embeddings_10x.parquet      6,144-d = features_dim concat
+#        elf_patient_embeddings_10x_768.parquet  3,840-d = features_768 concat (5 × 768)
 #
 # Output destination (Drive): …/nature_inspired_project/phase_2/Proposed_ELF_NIC_TrackD/embeddings/
-#   ├── slide_npy/<fm>/<SLIDE_FOLDER>.npy   per-slide float32 vector — the SAME layout and
-#   │                                        path the HPC uploader (scripts/upload_elf_embeddings.py)
-#   │                                        and embed_elf.py read, so HPC + molab runs interoperate
-#   ├── elf_patient_embeddings_10x.parquet  patient-level 6,144-d (embed_elf.py format)
-#   ├── elf_slide_completeness.csv          per-slide per-fm done status
-#   └── extraction_log.jsonl                per-slide timings and errors
+#   ├── README.md                              folder map, output shapes, file listing, how to load
+#   ├── slide_npy/<fm>/<SLIDE_FOLDER>.npy      features_dim, float32 (C,) — HPC uploader layout
+#   ├── slide_npy_768/<fm>/<SLIDE_FOLDER>.npy  features_768, float32 (768,)
+#   ├── elf_patient_embeddings_10x.parquet     6,144-d patient-level (features_dim concat)
+#   ├── elf_patient_embeddings_10x_768.parquet 3,840-d patient-level (features_768 concat)
+#   ├── elf_slide_completeness.csv             per-slide per-fm done status
+#   └── extraction_log.jsonl                   per-slide timings and errors
+#
+# ── The dual-output done-set (BOTH outputs required per slide/fm) ─────────────────────────
+# A (slide, fm) counts as done only once BOTH npy exist on Drive: slide_npy/<fm>/<key>.npy
+# (features_dim) AND slide_npy_768/<fm>/<key>.npy (features_768). The earlier single-output
+# run left 2,003 × 5 features_dim npy on Drive; this version therefore finds every slide
+# pending for the missing features_768 output and re-encodes tiles (both outputs come from
+# the same forward pass), then fills whichever of the two is missing without touching the
+# one already on Drive.
 #
 # ── The hard no-re-extraction guarantee (multiple accounts may run concurrently) ─────────
-# A slide/fm counts as done once slide_npy/<fm>/<key>.npy exists on Drive — same rule as
-# the HPC pipeline ("a slide counts as done once its pooled npy exists"). The notebook
-# never encodes an existing embedding, enforced at three layers:
+# A slide/fm counts as done once BOTH outputs exist on Drive — slide_npy/<fm>/<key>.npy
+# (features_dim) AND slide_npy_768/<fm>/<key>.npy (features_768). The notebook never
+# encodes a slide/fm whose both outputs are already there, enforced at three layers:
 #   1. STARTUP: full paginated listing of all five slide_npy/<fm>/ folders → done-set
 #      (embeddings uploaded by any account are seen immediately),
 #   2. EVERY N SLIDES (settings: resume_check_every_n, default 8): the done-set is
@@ -107,6 +122,7 @@ app = marimo.App(width="medium", auto_download=["html"])
 with app.setup:
     # ── (a) stdlib ────────────────────────────────────────────────────────────────────────
     import base64
+    import hashlib
     import io
     import json
     import os
@@ -191,6 +207,7 @@ with app.setup:
     PHASE2_FOLDER_ID = "1m9-taasmWh64ZKb8kmONzLTG1QzIQ99Y"  # nature_inspired_project/phase_2 (scripts/upload_elf_embeddings.py)
     BACKBONES = {"uni": 1024, "conch": 768, "gigapath": 1536, "virchow2": 1280, "h0": 1536}
     FM_ORDER = ["uni", "conch", "gigapath", "virchow2", "h0"]          # = mmf_tmb.proposed.data.BACKBONES order
+    SLIDE_DIM_768 = 768    # ELFSlideEncoder.embed_dim — width of the second output (features_768), every FM
     ELF_FLAG = {"uni": "uni", "conch": "conch_v1_5", "gigapath": "gigapath",
                 "virchow2": "virchow2", "h0": "h0"}                    # our key → ELF --fm flag / h5 folder
     ROLE_PRIORITY = {"development": 0, "validation": 1, "external_test": 2}
@@ -600,7 +617,7 @@ with app.setup:
             is_last = i == len(parts) - 1
             want_dir = (not is_last) or is_dir
 
-            if i > 0 and parts[i - 1] in ("slides", "slide_npy") and not is_last:
+            if i > 0 and parts[i - 1] in ("slides", "slide_npy", "slide_npy_768") and not is_last:
                 gdrive_prewarm_children(fs, "/".join(parts[:i]), parent_id)
 
             if cur_path in DRIVE_ID_CACHE:
@@ -705,7 +722,8 @@ with app.setup:
             if not folder_id:
                 raise RuntimeError(f"Failed to resolve/create Drive folder: {remote_dir}")
             norm = gdrive_norm(fs, remote_dir)
-            if norm.endswith("/slides") or "/slide_npy/" in norm or norm.endswith("/slide_npy"):
+            if (norm.endswith("/slides") or "/slide_npy/" in norm or norm.endswith("/slide_npy")
+                    or "/slide_npy_768/" in norm or norm.endswith("/slide_npy_768")):
                 gdrive_prewarm_children(fs, norm, folder_id)
 
         retry_fs_op(_op)
@@ -1038,6 +1056,13 @@ with app.setup:
     def load_npy_bytes(data: bytes) -> np.ndarray:
         return np.load(io.BytesIO(data), allow_pickle=False).astype(np.float32).reshape(-1)
 
+    def sha256_file(path) -> str:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
     # ── (k) tile-encoder adapters (mmf_tmb/elf_features/encoders.py recipes) ──────────────
     class TimmEncoder:
         """UNI, Prov-GigaPath, Virchow2, H-optimus-0 via timm hf-hub loaders (fp16 on GPU)."""
@@ -1323,17 +1348,24 @@ with app.setup:
         return elf_mod.load_encoder(ckpt, device=device), elf_mod
 
     def elf_pool_features(elf_mod, elf_model, fm: str, feats: np.ndarray, device):
-        """Patch features [N, C] → pooled slide vector [slide_dim] (features_dim).
+        """Patch features [N, C] → BOTH pooled slide vectors of the ELF slide encoder.
 
         Mirrors ELF's extract_multiple_model_slide_embedding: preprocess_patch_features
-        (virchow2 2560 → 1280 by averaging the two halves) → [1, N, C] → ABMIL → features_dim."""
+        (virchow2 2560 → 1280 by averaging the two halves) → [1, N, C] → ABMIL, whose
+        forward returns (features_dim [1, C], features_768 [1, 768], attention [1, 1, N]).
+        Both are the same attention weights applied to (a) the native FM features and
+        (b) the interpolate→LayerNorm 768-d space where the attention was computed.
+        Returns (vec_dim [slide_dim], vec_768 [768]) — float32, flattened."""
         x = torch.from_numpy(np.asarray(feats, dtype=np.float32))
         x = elf_mod.preprocess_patch_features(x, ELF_FLAG[fm])
         with torch.inference_mode():
             xb = x.unsqueeze(0).to(device)
             lens = torch.tensor([xb.shape[-1]], device=device)
-            features_dim, _features_768, _attention = elf_model(xb, lens=lens)
-        return features_dim.detach().float().cpu().numpy().reshape(-1)
+            features_dim, features_768, _attention = elf_model(xb, lens=lens)
+        return (
+            features_dim.detach().float().cpu().numpy().reshape(-1),
+            features_768.detach().float().cpu().numpy().reshape(-1),
+        )
 
     # ── (m) done-set machinery — the no-re-extraction guarantee ───────────────────────────
     def fm_store_dirs(fs, remote_store_dir):
@@ -1380,6 +1412,23 @@ with app.setup:
             return True
         return False
 
+    def refresh_done_both(fs, remote_store_dir, fm_ids, remote_store_dir_768, fm_ids_768):
+        """Dual-output done-set: done[fm] = slide keys whose BOTH outputs exist on Drive.
+
+        features_dim: slide_npy/<fm>/<key>.npy · features_768: slide_npy_768/<fm>/<key>.npy.
+        Returns (done_both, done_dim, done_768) — the per-output sets are kept for reporting."""
+        d_dim = refresh_done_remote(fs, remote_store_dir, fm_ids)
+        d_768 = refresh_done_remote(fs, remote_store_dir_768, fm_ids_768)
+        return {fm: d_dim[fm] & d_768[fm] for fm in FM_ORDER}, d_dim, d_768
+
+    def fresh_fm_done_both(fs, remote_store_dir, fm_ids, remote_store_dir_768, fm_ids_768,
+                           fm: str, key: str) -> bool:
+        """Targeted pre-encode probe: do BOTH outputs of (fm, key) exist on Drive RIGHT NOW?"""
+        return (
+            fresh_fm_done(fs, remote_store_dir, fm_ids, fm, key)
+            and fresh_fm_done(fs, remote_store_dir_768, fm_ids_768, fm, key)
+        )
+
     # ── (n) Track D split decode (mmf-tmb splits/track_d.csv, MIT — embedded bitstring) ───
     def load_track_d_split():
         csv_text = zlib.decompress(base64.b64decode(TRACK_D_CSV_B64)).decode("utf-8")
@@ -1408,13 +1457,22 @@ def _():
 
     `tiles.tar → kept tiles → 2×2 stitching (10x, 256 µm FoV) → 5 tile encoders (fp16,
     resident on GPU) → patch features h5 (transient) → ELF slide encoder (interpolate →
-    LayerNorm → 8-head ABMIL, Virchow2 2560 → 1280) → slide_npy/<fm>/<SLIDE_FOLDER>.npy → Drive`.
+    LayerNorm → 8-head ABMIL, Virchow2 2560 → 1280) → BOTH slide outputs:
+    slide_npy/<fm>/<SLIDE_FOLDER>.npy (features_dim) and slide_npy_768/<fm>/<SLIDE_FOLDER>.npy
+    (features_768) → Drive`.
 
     | component | pinned source | input → output |
     |---|---|---|
     | tile encoders | `MahmoodLab/UNI` · `MahmoodLab/conchv1_5` (TRIDENT conch_v15 recipe) · `prov-gigapath/prov-gigapath` · `paige-ai/Virchow2` · `bioptimus/H-optimus-0` — exact `mmf_tmb/elf_features/{specs,encoders}.py` recipes | `256² patch → [1024 / 768 / 1536 / 2560 / 1536]` |
-    | slide pooling | `luoxd96/ELF elf_slide_encoder.pth` — code embedded verbatim from `lilab-stanford/ELF inference/model.py` (bitstring, GPL-3.0) | `[N, C] → [C]` (uni 1024 · conch 768 · gigapath 1536 · virchow2 1280 · h0 1536 = 6,144) |
-    | assembly | `scripts/embed_elf.py` convention | patient mean-pool → 6,144-d parquet (fail-closed) |
+    | slide pooling | `luoxd96/ELF elf_slide_encoder.pth` — code embedded verbatim from `lilab-stanford/ELF inference/model.py` (bitstring, GPL-3.0) | one forward → **two** outputs: `features_dim [1, C]` (uni 1024 · conch 768 · gigapath 1536 · virchow2 1280 · h0 1536 = 6,144) and `features_768 [1, 768]` (5 × 768 = 3,840) |
+    | assembly | `scripts/embed_elf.py` convention | patient mean-pool → TWO parquets: 6,144-d (features_dim) + 3,840-d (features_768), fail-closed |
+
+    **Two outputs, one forward** — the ELF slide encoder's forward returns
+    `(features_dim, features_768, attention)`: the same attention weights applied to the
+    native FM feature space (`features_dim`, width C) and to the interpolate→LayerNorm
+    768-d space where the attention was computed (`features_768`). Both are stored per
+    slide/FM and per patient; the paper's ensemble ("concatenate features_dim") is the
+    6,144-d parquet, and the 768-d output is the shared-space alternative.
 
     **Molab tuning** — all five tile encoders stay resident in fp16 (~7 GB VRAM) and each
     slide's tiles are read **once** from `tiles.tar` and encoded by every pending model;
@@ -1422,16 +1480,18 @@ def _():
     TRIDENT install — both files are embedded as compressed bitstrings). Shards are
     prefetched **2 slides ahead** onto the scratch dir, each local `tiles.tar` is deleted
     immediately after materialization, transient patch h5 are pruned after pooling, and
-    every finished `slide_npy/<fm>/<SLIDE_FOLDER>.npy` is uploaded to Drive **immediately**.
+    every finished npy of each output is uploaded to Drive **immediately**.
 
     **Multiple accounts** — every account re-lists the Drive done-set **before the run**,
-    then again **before every N slides** (settings, default 8) and, per default, probes the
-    exact `slide_npy/<fm>/<SLIDE_FOLDER>.npy` **immediately before each GPU pass**. An
-    embedding that exists on Drive is **never re-extracted** (hard limit); an optional
-    shard (index modulo) can additionally partition the cohort between accounts.
+    then again **before every N slides** (settings, default 16) and, per default, probes the
+    exact `slide_npy/<fm>/<SLIDE_FOLDER>.npy` + `slide_npy_768/<fm>/<SLIDE_FOLDER>.npy`
+    **immediately before each GPU pass**. A (slide, fm) whose **both** outputs exist on
+    Drive is **never re-extracted** (hard limit); an optional shard (index modulo) can
+    additionally partition the cohort between accounts.
 
-    The patient-level parquet this notebook writes is `embed_elf.py`-compatible
-    (`patient_id` + `uni_0…h0_1535`), so `mmf_tmb/proposed/` consumes it unchanged.
+    The 6,144-d patient parquet this notebook writes is `embed_elf.py`-compatible
+    (`patient_id` + `uni_0…h0_1535`), so `mmf_tmb/proposed/` consumes it unchanged; the
+    3,840-d companion parquet uses the same `<fm>_<i>` naming (i = 0…767 per fm).
     """)
 
 
@@ -1457,7 +1517,8 @@ def _():
                 "experiment_folder_name": mo.ui.text(
                     value="Proposed_ELF_NIC_TrackD/embeddings",
                     label="Experiment subfolder inside destination — npy land at "
-                          "<dest>/<subfolder>/slide_npy/<fm>/<SLIDE_FOLDER>.npy (the HPC layout)",
+                          "<dest>/<subfolder>/slide_npy/<fm>/<SLIDE_FOLDER>.npy and "
+                          "<dest>/<subfolder>/slide_npy_768/<fm>/<SLIDE_FOLDER>.npy",
                 ),
                 "hf_token": mo.ui.text(
                     value="",
@@ -1514,7 +1575,8 @@ def _():
                 ),
                 "do_extract": mo.ui.checkbox(
                     True,
-                    label="Extraction: tiles.tar → 10x stitching → 5 encoders → ELF pooling → slide_npy/<fm>/<SLIDE>.npy",
+                    label="Extraction: tiles.tar → 10x stitching → 5 encoders → ELF pooling → BOTH slide outputs "
+                          "(slide_npy/<fm>/<SLIDE>.npy features_dim + slide_npy_768/<fm>/<SLIDE>.npy features_768)",
                 ),
                 "concurrent_fms": mo.ui.checkbox(
                     True,
@@ -1522,7 +1584,8 @@ def _():
                 ),
                 "do_assemble": mo.ui.checkbox(
                     False,
-                    label="Assembly: patient-level 6,144-d parquet (embed_elf.py format, fail-closed) + completeness CSV",
+                    label="Assembly: patient-level parquets — 6,144-d (features_dim) + 3,840-d (features_768), "
+                          "embed_elf.py format, fail-closed + completeness CSV",
                 ),
                 "role_order": mo.ui.radio(
                     options=["development-first", "external-first"],
@@ -1810,13 +1873,16 @@ def _(
 
     slides_path = src_root / "processed" / "wsi_tiles" / "tile256_mpp0.50_jpg95_tum50" / "slides"
     out_path = dest_parent / EXP_FOLDER_NAME
-    remote_store_dir = out_path / "slide_npy"     # slide_npy/<fm>/<SLIDE_FOLDER>.npy — the HPC layout
+    remote_store_dir = out_path / "slide_npy"          # features_dim  — HPC layout
+    remote_store_dir_768 = out_path / "slide_npy_768"  # features_768  — same <fm>/<key>.npy layout
     ensure_dir(fs, out_path)
     ensure_dir(fs, remote_store_dir)
+    ensure_dir(fs, remote_store_dir_768)
     print(f"Source tiles path: {slides_path}", flush=True)
     print(f"Experiment output path: {out_path}", flush=True)
-    print(f"Per-fm npy store: {remote_store_dir}/<fm>/<SLIDE_FOLDER>.npy", flush=True)
-    return fs, out_path, remote_store_dir, slides_path, src_root
+    print(f"Per-fm npy stores: {remote_store_dir}/<fm>/<SLIDE_FOLDER>.npy (features_dim) · "
+          f"{remote_store_dir_768}/<fm>/<SLIDE_FOLDER>.npy (features_768)", flush=True)
+    return fs, out_path, remote_store_dir, remote_store_dir_768, slides_path, src_root
 
 
 @app.cell
@@ -1945,6 +2011,7 @@ def _(
     fs,
     hf_ready,
     remote_store_dir,
+    remote_store_dir_768,
     slides_path,
 ):
     # ---- PREFLIGHT (check before the run) — everything that can fail, fails here, before
@@ -2005,17 +2072,28 @@ def _(
     print(f"[5] Drive OK: {len(cohort) - len(_missing)}/{len(cohort)} cohort slides have tile shards "
           f"({len(_missing)} missing → skipped at extraction)", flush=True)
 
-    # 6 · remote done-set: FIRST full listing of slide_npy/<fm>/ (embeddings from any account)
+    # 6 · remote done-set: FIRST full listing of BOTH npy stores (features_dim + features_768)
     ensure_dir(fs, remote_store_dir)
+    ensure_dir(fs, remote_store_dir_768)
     fm_folder_ids = {
         fm: gdrive_resolve_id(fs, remote_store_dir / fm, is_dir=True, create_dir=True)
         for fm in FM_ORDER
     }
-    DONE_REMOTE = refresh_done_remote(fs, remote_store_dir, fm_folder_ids)
+    fm_folder_ids_768 = {
+        fm: gdrive_resolve_id(fs, remote_store_dir_768 / fm, is_dir=True, create_dir=True)
+        for fm in FM_ORDER
+    }
+    DONE_REMOTE, _DONE_DIM, _DONE_768 = refresh_done_both(
+        fs, remote_store_dir, fm_folder_ids, remote_store_dir_768, fm_folder_ids_768
+    )
     _tot = sum(len(v) for v in DONE_REMOTE.values())
     print(f"[6] done-set on Drive: {len(DONE_REMOTE['uni'])}/{len(cohort)} slides complete "
-          f"(all 5 fm) · {_tot} npy files total · "
+          f"(all 5 fm, BOTH outputs) · {_tot} full slide-fm pairs · "
           f"per fm: {{{', '.join(f'{k}: {len(v)}' for k, v in DONE_REMOTE.items())}}}", flush=True)
+    _dim_counts = {k: len(v) for k, v in _DONE_DIM.items()}
+    _768_counts = {k: len(v) for k, v in _DONE_768.items()}
+    print(f"    per-output npy on Drive · features_dim: {_dim_counts} · features_768: {_768_counts}",
+          flush=True)
 
     # 7 · work plan + ETA
     _pend = {
@@ -2039,7 +2117,7 @@ def _(
     else:
         print("PREFLIGHT PASSED — run the extraction cell below.", flush=True)
     print("=" * 78, flush=True)
-    return DONE_REMOTE, PREPASS_OK, fm_folder_ids
+    return DONE_REMOTE, PREPASS_OK, fm_folder_ids, fm_folder_ids_768
 
 
 @app.cell
@@ -2060,9 +2138,11 @@ def _(
     WORK,
     cohort,
     fm_folder_ids,
+    fm_folder_ids_768,
     fs,
     out_path,
     remote_store_dir,
+    remote_store_dir_768,
     slides_path,
 ):
     mo.stop(
@@ -2076,10 +2156,11 @@ def _(
     import gc
 
     _LOG_LOCK = threading.Lock()
-    store_root = WORK / "elf_store"        # local npy cache (checkpoint before upload)
+    store_root = WORK / "elf_store"            # local features_dim npy cache (checkpoint before upload)
+    store_root_768 = WORK / "elf_store_768"    # local features_768 npy cache
     patch_root = WORK / "elf_patch"        # transient patch h5 (<flag>/<dataset>/h5_files/<key>.h5)
     shards_dir = WORK / "shards"
-    for _d in (store_root, patch_root, shards_dir):
+    for _d in (store_root, store_root_768, patch_root, shards_dir):
         _d.mkdir(parents=True, exist_ok=True)
 
     # ---- encoders: all five resident in fp16 (loaded once, reused across every slide) ----
@@ -2131,46 +2212,63 @@ def _(
     failed, done_fms = [], {fm: 0 for fm in FMS}
     t0_all = time.time()
 
-    # ---- resume state (startup): fresh Drive listing ∨ local npy cache ----
-    done = refresh_done_remote(fs, remote_store_dir, fm_folder_ids)
+    # ---- resume state (startup): fresh Drive listing ∨ local npy cache — BOTH outputs ----
+    done, _done_dim_remote, _done_768_remote = refresh_done_both(
+        fs, remote_store_dir, fm_folder_ids, remote_store_dir_768, fm_folder_ids_768
+    )
     _drift = {k: len(done[k]) - len(DONE_REMOTE[k]) for k in FMS}
     print(f"preflight done-set was {dict((k, len(v)) for k, v in DONE_REMOTE.items())} · "
           f"re-listed now: {dict((k, len(v)) for k, v in done.items())} "
           f"(drift since preflight: {_drift} — embeddings from other accounts are picked up)",
           flush=True)
-    have_local = {}
+    have_local, have_local_768 = {}, {}
     for _fm in FMS:
         _sd = store_root / _fm
         have_local[_fm] = ({p.stem for p in _sd.glob("*.npy")} if _sd.is_dir() else set())
+        _sd7 = store_root_768 / _fm
+        have_local_768[_fm] = ({p.stem for p in _sd7.glob("*.npy")} if _sd7.is_dir() else set())
+    have_local_both = {fm: have_local[fm] & have_local_768[fm] for fm in FMS}   # complete locally
     _reupload = [
-        (_fm, _k)
+        (_fm, _k, False)
         for _fm in FMS
-        for _k in sorted(have_local[_fm] - done[_fm])
+        for _k in sorted(have_local[_fm] - _done_dim_remote[_fm])
+    ] + [
+        (_fm, _k, True)
+        for _fm in FMS
+        for _k in sorted(have_local_768[_fm] - _done_768_remote[_fm])
     ]
     print(
-        f"resume: Drive done-set {dict((k, len(v)) for k, v in done.items())} · local npy cache "
-        f"{dict((k, len(v)) for k, v in have_local.items())} · {len(_reupload)} local-only "
-        "npy will be re-uploaded (never re-encoded)",
+        f"resume: Drive done-set (both outputs) {dict((k, len(v)) for k, v in done.items())} · "
+        f"local caches: features_dim {dict((k, len(v)) for k, v in have_local.items())} · "
+        f"features_768 {dict((k, len(v)) for k, v in have_local_768.items())} · "
+        f"{len(_reupload)} local-only npy will be re-uploaded (never re-encoded)",
         flush=True,
     )
 
-    def _reupload_one(fm, key):
-        local = npy_local_path(store_root, fm, key)
-        upload_file(fs, local, remote_store_dir / fm / f"{key}.npy")
-        done[fm].add(key)
+    def _reupload_one(fm, key, is_768=False):
+        if is_768:
+            local = npy_local_path(store_root_768, fm, key)
+            remote = remote_store_dir_768 / fm / f"{key}.npy"
+        else:
+            local = npy_local_path(store_root, fm, key)
+            remote = remote_store_dir / fm / f"{key}.npy"
+        upload_file(fs, local, remote)
 
-    for _fm, _k in _reupload:
-        _upload_futures.append(upload_pool.submit(_reupload_one, _fm, _k))
+    for _fm, _k, _is768 in _reupload:
+        _upload_futures.append(upload_pool.submit(_reupload_one, _fm, _k, _is768))
 
     def _h5_path(fm, key):
         return patch_root / ELF_FLAG[fm] / PATCH_DATASET / "h5_files" / f"{key}.h5"
 
-    # ---- build the work plan ----
+    def _upload_npy(_fs, _local, _remote, _fm, _key):
+        upload_file(_fs, _local, _remote)
+
+    # ---- build the work plan (a slide/fm is pending unless BOTH outputs exist) ----
     todo = []
     for _s in cohort:
         _key = _s["SLIDE_FOLDER"]
         _pend = [fm for fm in FMS
-                 if _key not in done[fm] and _key not in have_local[fm]]
+                 if _key not in done[fm] and _key not in have_local_both[fm]]
         if _pend:
             todo.append({"slide": _s, "pending": _pend})
     print(f"work plan: {len(todo)} slides × pending fm (fov={ELF_FOV}, dataset={PATCH_DATASET})",
@@ -2194,11 +2292,14 @@ def _(
         n_patches = len(tiles)
         coords_np = np.asarray(coords, dtype=np.int64)
 
-        # Phase 1: classify FMs — skip (on Drive) / reuse h5 / encode
+        # Phase 1: classify FMs — skip (both outputs on Drive) / reuse h5 / encode
         _skip, _reuse, _encode = set(), {}, []
         for fm in pending:
-            if PER_ITEM_PROBE and fresh_fm_done(fs, remote_store_dir, fm_folder_ids, fm, key):
-                print(f"    ↷ {fm} {key}: npy already on Drive (fresh probe) — skipped, "
+            if PER_ITEM_PROBE and fresh_fm_done_both(
+                fs, remote_store_dir, fm_folder_ids,
+                remote_store_dir_768, fm_folder_ids_768, fm, key,
+            ):
+                print(f"    ↷ {fm} {key}: both outputs already on Drive (fresh probe) — skipped, "
                       "NOT re-extracted", flush=True)
                 done[fm].add(key)
                 _skip.add(fm)
@@ -2227,7 +2328,7 @@ def _(
                 print(f"    ✓ {fm} {key}: {all_feats[fm].shape} encoded in {time.time() - t1:.1f}s"
                       f"{' (concurrent)' if CONCURRENT_FMS else ''}", flush=True)
 
-        # Phase 3: ELF pool + save + upload (serial, fast — no GPU contention)
+        # Phase 3: ELF pool → BOTH slide outputs → save → upload (serial, fast — no GPU contention)
         done_here = []
         for fm in pending:
             if fm in _skip:
@@ -2240,22 +2341,33 @@ def _(
                       "— no GPU re-encode", flush=True)
             else:
                 feats = all_feats[fm]
-            vec = elf_pool_features(_ELF["mod"], _ELF["model"], fm, feats, DEVICE_STR)
-            if vec.size != FM_SPECS[fm]["slide_dim"]:
-                raise ValueError(f"{key}: {fm} slide width {vec.size} != {FM_SPECS[fm]['slide_dim']}")
-            if not np.isfinite(vec).all():
+            vec_dim, vec_768 = elf_pool_features(_ELF["mod"], _ELF["model"], fm, feats, DEVICE_STR)
+            if vec_dim.size != FM_SPECS[fm]["slide_dim"]:
+                raise ValueError(
+                    f"{key}: {fm} features_dim width {vec_dim.size} != {FM_SPECS[fm]['slide_dim']}"
+                )
+            if vec_768.size != SLIDE_DIM_768:
+                raise ValueError(f"{key}: {fm} features_768 width {vec_768.size} != {SLIDE_DIM_768}")
+            if not np.isfinite(vec_dim).all():
                 raise ValueError(f"{key}: {fm} non-finite features_dim")
-            local_npy = save_npy_atomic(npy_local_path(store_root, fm, key), vec)
+            if not np.isfinite(vec_768).all():
+                raise ValueError(f"{key}: {fm} non-finite features_768")
+            # write + upload each output only when it is not already on Drive
+            if key not in _done_dim_remote[fm]:
+                local_dim = save_npy_atomic(npy_local_path(store_root, fm, key), vec_dim)
+                _upload_futures.append(upload_pool.submit(_upload_npy, fs, local_dim,
+                                   remote_store_dir / fm / f"{key}.npy", fm, key))
+            if key not in _done_768_remote[fm]:
+                local_768 = save_npy_atomic(npy_local_path(store_root_768, fm, key), vec_768)
+                _upload_futures.append(upload_pool.submit(_upload_npy, fs, local_768,
+                                   remote_store_dir_768 / fm / f"{key}.npy", fm, key))
             h5p.unlink(missing_ok=True)   # patch h5 pruned after pooling
             del feats
+            _done_dim_remote[fm].add(key)
+            _done_768_remote[fm].add(key)
             done[fm].add(key)
             done_fms[fm] += 1
             done_here.append(fm)
-            # non-blocking upload: npy saved locally; Drive sync runs in background
-            def _upload_npy(_fs, _local, _remote, _fm, _key):
-                upload_file(_fs, _local, _remote)
-            _upload_futures.append(upload_pool.submit(_upload_npy, fs, local_npy,
-                               remote_store_dir / fm / f"{key}.npy", fm, key))
         return done_here, time.time() - t0, n_patches
 
     # ---- main loop: done-set re-check before every N slides + per-item probes ----
@@ -2265,8 +2377,10 @@ def _(
     try:
         while idx < len(todo):
             if since_refresh >= RESUME_EVERY_N:
-                # the explicit "check before every N slides extractions" — full re-listing
-                done = refresh_done_remote(fs, remote_store_dir, fm_folder_ids)
+                # the explicit "check before every N slides extractions" — full re-listing (both outputs)
+                done, _done_dim_remote, _done_768_remote = refresh_done_both(
+                    fs, remote_store_dir, fm_folder_ids, remote_store_dir_768, fm_folder_ids_768
+                )
                 for _j in range(idx, len(todo)):
                     _it = todo[_j]
                     _it["pending"] = [fm for fm in _it["pending"]
@@ -2292,9 +2406,9 @@ def _(
                     "status": "ok", "fms": done_here, "sec": round(dt, 1),
                     "n_patches": n_patches,
                 })
-                print(f"  ✓ {key}: {len(done_here)} fm pooled+uploaded in {dt:.0f}s "
+                print(f"  ✓ {key}: {len(done_here)} fm pooled+uploaded (both outputs) in {dt:.0f}s "
                       f"({idx + 1}/{len(todo)} planned · "
-                      f"{sum(len(v) for v in done.values())} npy on Drive)", flush=True)
+                      f"{sum(len(v) for v in done.values())} slide-fm pairs complete on Drive)", flush=True)
             except Exception as err:
                 failed.append(key)
                 stager.release(item["slide"])   # free the failed slide's local tiles.tar
@@ -2333,12 +2447,25 @@ def _(
 
 
 @app.cell
-def _(FMS, LOG_PATH, cohort, fm_folder_ids, fs, remote_store_dir):
+def _(
+    FMS,
+    LOG_PATH,
+    cohort,
+    fm_folder_ids,
+    fm_folder_ids_768,
+    fs,
+    remote_store_dir,
+    remote_store_dir_768,
+):
     # ---- Live progress (read-only; re-run any time — does NOT disturb the extraction cell) ----
-    # Counts the SHARED Drive done-set, so it reflects HPC + Molab combined.
-    _d = refresh_done_remote(fs, remote_store_dir, fm_folder_ids)
+    # Counts the SHARED Drive done-set (BOTH outputs), so it reflects HPC + Molab combined.
+    _d, _d_dim, _d_768 = refresh_done_both(
+        fs, remote_store_dir, fm_folder_ids, remote_store_dir_768, fm_folder_ids_768
+    )
     _total = len(cohort)
     _per_fm = {fm: len(_d[fm]) for fm in FMS}
+    _per_dim = {fm: len(_d_dim[fm]) for fm in FMS}
+    _per_768 = {fm: len(_d_768[fm]) for fm in FMS}
     _complete = sum(1 for s in cohort if all(s["SLIDE_FOLDER"] in _d[fm] for fm in FMS))
     _pct = 100.0 * _complete / _total if _total else 0.0
     _recent, _eta = [], "n/a"
@@ -2354,12 +2481,18 @@ def _(FMS, LOG_PATH, cohort, fm_folder_ids, fs, remote_store_dir):
         for r in _recent
     ) or "| (no slides logged yet) | | | |"
     _fm_line = " · ".join(f"{fm}: {_per_fm[fm]}/{_total}" for fm in FMS)
+    _dim_line = " · ".join(f"{fm}: {_per_dim[fm]}/{_total}" for fm in FMS)
+    _768_line = " · ".join(f"{fm}: {_per_768[fm]}/{_total}" for fm in FMS)
     _progress_md = mo.md(f"""
 ### ELF extraction progress (shared Drive done-set — HPC + Molab combined)
 
-**{_complete} / {_total} slides complete (all {len(FMS)} fm) · {_pct:.1f}%**
+**{_complete} / {_total} slides complete (all {len(FMS)} fm × BOTH outputs) · {_pct:.1f}%**
 
-Per-fm pooled npy on Drive: {_fm_line}
+Per-fm complete pairs (features_dim + features_768) on Drive: {_fm_line}
+
+features_dim npy (`slide_npy/`): {_dim_line}
+
+features_768 npy (`slide_npy_768/`): {_768_line}
 
 Rough remaining: {_eta}
 
@@ -2373,15 +2506,23 @@ Rough remaining: {_eta}
 @app.cell(hide_code=True)
 def _():
     mo.md(r"""
-    ## Assembly — patient-level 6,144-d parquet (`embed_elf.py` convention)
+    ## Assembly — two patient-level parquets: 6,144-d (`features_dim`) + 3,840-d (`features_768`)
 
-    Pulls every finished slide vector (local npy cache, or `slide_npy/<fm>/<SLIDE_FOLDER>.npy`
-    from Drive — any account's uploads), re-lists the Drive done-set fresh, then mean-pools
-    each patient's slides per backbone and concatenates the five blocks in `BACKBONES` order
-    (uni 1024 · conch 768 · gigapath 1536 · virchow2 1280 · h0 1536 = **6,144**). One row per
-    patient: `patient_id` + `<fm>_<i>` columns — exactly what `mmf_tmb/proposed/data.py` reads.
-    Fail-closed like `embed_elf.py`: the parquet is written only when every patient in scope
-    has all five backbones; the per-slide completeness CSV is always written.
+    Pulls every finished slide vector (local npy cache, or `slide_npy/<fm>/<SLIDE_FOLDER>.npy` /
+    `slide_npy_768/<fm>/<SLIDE_FOLDER>.npy` from Drive — any account's uploads), re-lists the
+    Drive done-set fresh, then mean-pools each patient's slides per backbone and concatenates
+    the five blocks in `BACKBONES` order. One row per patient: `patient_id` + `<fm>_<i>`
+    columns — exactly what `mmf_tmb/proposed/data.py` reads.
+
+    - **output A** — `elf_patient_embeddings_10x.parquet`: `features_dim` ensemble,
+      uni 1024 · conch 768 · gigapath 1536 · virchow2 1280 · h0 1536 = **6,144** columns.
+    - **output B** — `elf_patient_embeddings_10x_768.parquet`: `features_768` ensemble,
+      5 × 768 = **3,840** columns (`<fm>_0 … <fm>_767` per fm in `FM_ORDER`).
+    - each parquet gets a `<stem>.sha256` sidecar (same convention as `upload_proposed.py`);
+      `elf_slide_completeness.csv` carries `<fm>` and `<fm>_768` status per slide.
+
+    Fail-closed like `embed_elf.py`: a parquet is written only when every patient in scope has
+    BOTH outputs for all five backbones; the per-slide completeness CSV is always written.
     """)
 
 
@@ -2395,33 +2536,46 @@ def _(
     fs,
     out_path,
     remote_store_dir,
+    remote_store_dir_768,
 ):
     mo.stop(not DO["assemble"], mo.md("**Assembly disabled in the settings form.**"))
-    _store_root = WORK / "elf_store"
+    _store_root = WORK / "elf_store"            # local features_dim npy cache
+    _store_root_768 = WORK / "elf_store_768"    # local features_768 npy cache
     ensure_dir(fs, remote_store_dir)
+    ensure_dir(fs, remote_store_dir_768)
     fm_ids_local = {
         fm: gdrive_resolve_id(fs, remote_store_dir / fm, is_dir=True, create_dir=True)
         for fm in FM_ORDER
     }
-    _done = refresh_done_remote(fs, remote_store_dir, fm_ids_local)
+    fm_ids_local_768 = {
+        fm: gdrive_resolve_id(fs, remote_store_dir_768 / fm, is_dir=True, create_dir=True)
+        for fm in FM_ORDER
+    }
+    _done, _done_dim, _done_768 = refresh_done_both(
+        fs, remote_store_dir, fm_ids_local, remote_store_dir_768, fm_ids_local_768
+    )
     _vec_cache = {}
 
-    def _has(fm, key):
+    def _has(fm, key, out="dim"):
         """done-status only (no download): local npy cache ∨ Drive done-set membership."""
-        if npy_local_path(_store_root, fm, key).is_file():
+        root = _store_root if out == "dim" else _store_root_768
+        ds = _done_dim if out == "dim" else _done_768
+        if npy_local_path(root, fm, key).is_file():
             return True
-        return key in _done[fm]
+        return key in ds[fm]
 
-    def _get_vec(fm, key):
-        """Slide vector [slide_dim] float32 — local npy cache first, else one Drive download."""
-        if (fm, key) in _vec_cache:
-            return _vec_cache[(fm, key)]
-        local = npy_local_path(_store_root, fm, key)
+    def _get_vec(fm, key, out="dim"):
+        """Slide vector [slide_dim] / [768] float32 — local npy cache first, else one Drive download."""
+        if (fm, key, out) in _vec_cache:
+            return _vec_cache[(fm, key, out)]
+        root = _store_root if out == "dim" else _store_root_768
+        rdir = remote_store_dir if out == "dim" else remote_store_dir_768
+        local = npy_local_path(root, fm, key)
         if local.is_file():
             v = np.load(local, allow_pickle=False).astype(np.float32).reshape(-1)
         else:
-            v = load_npy_bytes(read_remote_bytes(fs, remote_store_dir / fm / f"{key}.npy"))
-        _vec_cache[(fm, key)] = v
+            v = load_npy_bytes(read_remote_bytes(fs, rdir / fm / f"{key}.npy"))
+        _vec_cache[(fm, key, out)] = v
         return v
 
     # per-slide completeness (always written; status only — no npy downloads)
@@ -2432,49 +2586,62 @@ def _(
             if _k in _seen:
                 continue
             _seen.add(_k)
-            _st = {fm: ("done" if _has(fm, _k) else "missing") for fm in FM_ORDER}
+            _st = {fm: ("done" if _has(fm, _k, "dim") else "missing") for fm in FM_ORDER}
+            _st7 = {f"{fm}_768": ("done" if _has(fm, _k, "768") else "missing") for fm in FM_ORDER}
             _comp_rows.append({
                 "SLIDE_FOLDER": _k, "PATIENT_ID": _crow["patient_id"],
-                **_st, "N_DONE": sum(1 for v in _st.values() if v == "done"),
+                **_st, **_st7,
+                "N_DONE": sum(1 for fm in FM_ORDER
+                              if _st[fm] == "done" and _st7[f"{fm}_768"] == "done"),
             })
     completeness = pl.DataFrame(_comp_rows).sort(["PATIENT_ID", "SLIDE_FOLDER"])
     COMPLETENESS_CSV = WORK / "elf_slide_completeness.csv"
     completeness.write_csv(COMPLETENESS_CSV)
 
-    # patient-level assembly (fail-closed; downloads each slide vector at most once)
-    _stacked, _missing, _n_patients = [], [], 0
+    # patient-level assembly for BOTH outputs (fail-closed; downloads each slide vector at most once)
+    _stacked, _stacked_768, _missing, _n_patients = [], [], [], 0
     for _prow in DATASET_INDEX.iter_rows(named=True):
         pid = _prow["patient_id"]
         keys = [k for k in str(_prow["slide_keys"]).split(";") if k]
         if not keys:
             _missing.append((pid, FM_ORDER[0]))
             continue
-        if not all(_has(fm, k) for fm in BACKBONES for k in keys):
+        if not all(_has(fm, k, "dim") and _has(fm, k, "768")
+                   for fm in BACKBONES for k in keys):
             for fm in BACKBONES:
-                if not any(_has(fm, k) for k in keys):
+                if not any(_has(fm, k, "dim") and _has(fm, k, "768") for k in keys):
                     _missing.append((pid, fm))
             continue
-        parts = []
+        parts, parts_768 = [], []
         for fm, width in BACKBONES.items():
-            vecs = [v for v in (_get_vec(fm, k) for k in keys) if v is not None]
+            vecs = [v for v in (_get_vec(fm, k, "dim") for k in keys) if v is not None]
             if not vecs:
                 _missing.append((pid, fm))
                 break
             _v = np.mean(np.stack(vecs), axis=0)
             if _v.size != width:
-                raise ValueError(f"{pid}/{fm}: expected {width}, got {_v.size}")
+                raise ValueError(f"{pid}/{fm}: features_dim expected {width}, got {_v.size}")
             parts.append(_v.astype(np.float32))
-        if len(parts) == len(BACKBONES):
+            vecs7 = [v for v in (_get_vec(fm, k, "768") for k in keys) if v is not None]
+            if not vecs7:
+                _missing.append((pid, fm))
+                break
+            _v7 = np.mean(np.stack(vecs7), axis=0)
+            if _v7.size != SLIDE_DIM_768:
+                raise ValueError(f"{pid}/{fm}: features_768 expected {SLIDE_DIM_768}, got {_v7.size}")
+            parts_768.append(_v7.astype(np.float32))
+        if len(parts) == len(BACKBONES) and len(parts_768) == len(BACKBONES):
             _stacked.append(np.concatenate(parts))
+            _stacked_768.append(np.concatenate(parts_768))
             _n_patients += 1
 
     _per_fm_missing = {}
     for _pid, _fm in _missing:
         _per_fm_missing[_fm] = _per_fm_missing.get(_fm, 0) + 1
     print(f"scope: {COHORT_SCOPE.split(' (')[0]} · {_n_patients}/{len(DATASET_INDEX)} patients "
-          f"assembled · per-fm slide vectors on storage: "
+          f"assembled · per-fm complete pairs on storage: "
           f"{{{', '.join(f'{k}: {len(v)}' for k, v in _done.items())}}}", flush=True)
-    PARQUET_PATH = None
+    PARQUET_PATH, PARQUET_PATH_768 = None, None
     if _missing:
         print(
             f"⚠ fail-closed (embed_elf.py convention): {len(_missing)} (patient, backbone) pairs "
@@ -2483,9 +2650,11 @@ def _(
             f"{_missing[:4]}", flush=True,
         )
     else:
+        _pids = list(DATASET_INDEX["patient_id"].to_list())
+        # ---- output A: features_dim ensemble (6,144-d = 1024 + 768 + 1536 + 1280 + 1536) ----
         mat = np.stack(_stacked).astype(np.float32)
-        assert not np.isnan(mat).any(), "NaNs in assembled embeddings"
-        data = {"patient_id": list(DATASET_INDEX["patient_id"].to_list())}
+        assert not np.isnan(mat).any(), "NaNs in assembled embeddings (features_dim)"
+        data = {"patient_id": _pids}
         _j = 0
         for _fm, _w in BACKBONES.items():
             for _i in range(_w):
@@ -2493,25 +2662,51 @@ def _(
                 _j += 1
         PARQUET_PATH = WORK / f"elf_patient_embeddings_{ELF_FOV}.parquet"
         pl.DataFrame(data).write_parquet(PARQUET_PATH)
-        print(f"{PARQUET_PATH.name}: {mat.shape[0]} patients × {mat.shape[1]} features (6,144-d, "
-              f"BACKBONES order: {FM_ORDER})", flush=True)
+        print(f"{PARQUET_PATH.name}: {mat.shape[0]} patients × {mat.shape[1]} features (6,144-d "
+              f"features_dim, BACKBONES order: {FM_ORDER})", flush=True)
+        # ---- output B: features_768 ensemble (3,840-d = 5 × 768) ----
+        mat7 = np.stack(_stacked_768).astype(np.float32)
+        assert not np.isnan(mat7).any(), "NaNs in assembled embeddings (features_768)"
+        data7 = {"patient_id": _pids}
+        _j = 0
+        for _fm in FM_ORDER:
+            for _i in range(SLIDE_DIM_768):
+                data7[f"{_fm}_{_i}"] = mat7[:, _j]
+                _j += 1
+        PARQUET_PATH_768 = WORK / f"elf_patient_embeddings_{ELF_FOV}_768.parquet"
+        pl.DataFrame(data7).write_parquet(PARQUET_PATH_768)
+        print(f"{PARQUET_PATH_768.name}: {mat7.shape[0]} patients × {mat7.shape[1]} features "
+              f"(3,840-d features_768, FM_ORDER: {FM_ORDER})", flush=True)
+        # ---- sha256 sidecars (same convention as upload_proposed.py: <stem>.sha256) ----
+        for _p in (PARQUET_PATH, PARQUET_PATH_768):
+            _pf = Path(_p)
+            _pf.with_suffix(".sha256").write_text(f"{sha256_file(_pf)}  {_pf.name}\n")
 
     upload_file(fs, COMPLETENESS_CSV, out_path / "elf_slide_completeness.csv")
     if PARQUET_PATH is not None:
         upload_file(fs, PARQUET_PATH, out_path / PARQUET_PATH.name)
+        upload_file(fs, Path(PARQUET_PATH).with_suffix(".sha256"),
+                    out_path / Path(PARQUET_PATH).with_suffix(".sha256").name)
+    if PARQUET_PATH_768 is not None:
+        upload_file(fs, PARQUET_PATH_768, out_path / PARQUET_PATH_768.name)
+        upload_file(fs, Path(PARQUET_PATH_768).with_suffix(".sha256"),
+                    out_path / Path(PARQUET_PATH_768).with_suffix(".sha256").name)
     print(f"uploaded: elf_slide_completeness.csv"
-          + (" + " + PARQUET_PATH.name if PARQUET_PATH is not None else ""), flush=True)
-    return COMPLETENESS_CSV, PARQUET_PATH
+          + (" + " + PARQUET_PATH.name + " + " + PARQUET_PATH_768.name
+             if PARQUET_PATH is not None else ""), flush=True)
+    return COMPLETENESS_CSV, PARQUET_PATH, PARQUET_PATH_768
 
 
 @app.cell
-def _(COMPLETENESS_CSV, PARQUET_PATH):
+def _(COMPLETENESS_CSV, PARQUET_PATH, PARQUET_PATH_768):
     # ---- Reopen what was written (never end on a file that was not opened again) ----
     comp = pl.read_csv(COMPLETENESS_CSV)
     _n_done = comp.filter(pl.col("N_DONE") == len(FM_ORDER))
     _fm_done = {fm: int(comp[fm].eq("done").sum()) for fm in FM_ORDER}
+    _fm_done_768 = {fm: int(comp[f"{fm}_768"].eq("done").sum()) for fm in FM_ORDER}
     print(f"elf_slide_completeness.csv: {comp.height} slides · "
-          f"{_n_done.height} complete (all {len(FM_ORDER)} fm) · per-fm done: {_fm_done}",
+          f"{_n_done.height} complete (all {len(FM_ORDER)} fm, BOTH outputs) · "
+          f"features_dim done: {_fm_done} · features_768 done: {_fm_done_768}",
           flush=True)
     print(comp.head(3))
     if PARQUET_PATH is not None:
@@ -2528,7 +2723,21 @@ def _(COMPLETENESS_CSV, PARQUET_PATH):
               f"gigapath {sum(1 for c in _feat_cols if c.startswith('gigapath_'))}, "
               f"virchow2 {sum(1 for c in _feat_cols if c.startswith('virchow2_'))}, "
               f"h0 {sum(1 for c in _feat_cols if c.startswith('h0_'))}", flush=True)
-    else:
+    if PARQUET_PATH_768 is not None:
+        tab7 = pl.read_parquet(PARQUET_PATH_768)
+        _feat_cols7 = [c for c in tab7.columns if c != "patient_id"]
+        print(f"\n{PARQUET_PATH_768.name}: {tab7.shape} · {len(_feat_cols7)} feature columns "
+              f"(expect {len(FM_ORDER) * SLIDE_DIM_768} + patient_id)", flush=True)
+        print(tab7.select(["patient_id"] + _feat_cols7[:4]).head(3))
+        _check7 = tab7.select(_feat_cols7).to_numpy()
+        assert not np.isnan(_check7).any(), "NaNs in the assembled parquet (features_768)"
+        print(f"finite check ✓ · per-fm 768 widths: "
+              f"uni {sum(1 for c in _feat_cols7 if c.startswith('uni_'))}, "
+              f"conch {sum(1 for c in _feat_cols7 if c.startswith('conch_'))}, "
+              f"gigapath {sum(1 for c in _feat_cols7 if c.startswith('gigapath_'))}, "
+              f"virchow2 {sum(1 for c in _feat_cols7 if c.startswith('virchow2_'))}, "
+              f"h0 {sum(1 for c in _feat_cols7 if c.startswith('h0_'))}", flush=True)
+    if PARQUET_PATH is None:
         print("\nparquet not written (fail-closed) — finish extraction on all accounts, "
               "then re-run the assembly cell.", flush=True)
 
@@ -2564,10 +2773,19 @@ def _():
       pooler, fp16 autocast, its own eval transform) exactly as `encoder_factory("conch_v15")`
       does. The frozen `splits/track_d.csv` (MIT) is embedded too, so every account runs the
       identical cohort scope and role ordering without cloning the repo.
-    - **The no-re-extraction guarantee (hard limit)** — a slide/fm counts as done once
-      `slide_npy/<fm>/<SLIDE_FOLDER>.npy` exists on Drive (the HPC pipeline's own rule). Three
-      enforcement layers: (1) a full paginated listing of all five `slide_npy/<fm>/` folders
-      before the run and at every cell re-run; (2) a full re-listing **before every N slide
+    - **Two slide outputs, one forward pass** — ELF's `ELFSlideEncoder.forward` returns
+      `(features_dim [B, C], features_768 [B, 768], attention [B, 1, N])`; the same attention
+      weights are applied in the native FM space (`features_dim`) and in the interpolate →
+      LayerNorm 768-d space (`features_768`). Both are stored per (slide, fm):
+      `slide_npy/<fm>/<key>.npy` (features_dim, width C) and `slide_npy_768/<fm>/<key>.npy`
+      (features_768, 768) — and per patient: `elf_patient_embeddings_10x.parquet` (6,144-d)
+      and `elf_patient_embeddings_10x_768.parquet` (3,840-d). The ELF paper's ensemble
+      ("concatenate features_dim") is the 6,144-d file.
+    - **The no-re-extraction guarantee (hard limit)** — a slide/fm counts as done once BOTH
+      `slide_npy/<fm>/<SLIDE_FOLDER>.npy` (features_dim) and
+      `slide_npy_768/<fm>/<SLIDE_FOLDER>.npy` (features_768) exist on Drive. Three
+      enforcement layers: (1) a full paginated listing of all five `slide_npy/<fm>/` and
+      `slide_npy_768/<fm>/` folders before the run and at every cell re-run; (2) a full re-listing **before every N slide
       extractions** (`resume_check_every_n`, default 16) that recomputes the remaining plan;
       (3) per default, a targeted fresh Drive probe of the exact `npy` **immediately before
       each fm's GPU pass** (`per_item_probe`) — an embedding uploaded seconds ago by another

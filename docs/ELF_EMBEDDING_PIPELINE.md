@@ -78,12 +78,19 @@ ELF reduces it to 1280 internally.
 
 ### 4.2 ELF slide output (intermediate, node-local, pruned)
 
-Path: `/tmp/elf_slide/<elf_flag>_elf/<slide_key>.h5`. HDF5 dataset `features_dim`: float32
-`[1, slide_dim]` — the pooled slide vector. ELF also returns attention weights over tiles.
+Path: `/tmp/elf_slide/<elf_flag>_elf/<slide_key>.h5`. HDF5 datasets written by ELF's
+`extract_multiple_model_slide_embedding.py`:
+
+- `features_dim` float32 `[1, slide_dim]` — attention-pooled in the backbone's native space (the "ensemble" vector),
+- `features` float32 `[1, 768]` — the same attention pooled in the interpolate→LayerNorm 768-d space,
+- `attention_weights` float32 `[1, 1, N_tiles]` — the ABMIL attention over the tiles.
+
+The HPC converter reads only `features_dim` (§6.3). The Molab notebook's dual-output version stores both
+embedding outputs (§4.5).
 
 ### 4.3 Per-slide npy (this Drive folder, durable)
 
-Path: `slide_npy/<fm>/<slide_key>.npy`. A single float32 vector of shape `(slide_dim,)`:
+Path: `slide_npy/<fm>/<slide_key>.npy` (features_dim). A single float32 vector of shape `(slide_dim,)`:
 
 | FM (`<fm>`) | ELF flag (`<elf_flag>`) | slide_dim |
 | --- | --- | --- |
@@ -112,6 +119,22 @@ blocks in `BACKBONES` order (uni, conch, gigapath, virchow2, h0):
 The model target is `y = log10(TMB + 1e-3)`; the inverse is `max(0, 10**y - 1e-3)`. The fixed
 clinical TMB-high cutoff is 10 mut/Mb (never tuned).
 
+### 4.5 Second output — `features_768` (Molab dual-output version)
+
+The `ELFSlideEncoder` forward returns `(features_dim, features_768, attention)`. The Molab
+notebook (`notebooks/molab/TCGA_UCEC_ELF_Molab.py`) stores **both** embedding outputs:
+
+- per slide: `slide_npy/<fm>/<slide_key>.npy` (features_dim, `(slide_dim,)`) and
+  `slide_npy_768/<fm>/<slide_key>.npy` (features_768, `(768,)`);
+- per patient: `elf_patient_embeddings_10x.parquet` (features_dim concat, **6,144-d**) and
+  `elf_patient_embeddings_10x_768.parquet` (features_768 concat, 5 × 768 = **3,840-d**, columns
+  `<fm>_0 … <fm>_767` per backbone in `FM_ORDER`), same mean-pool-per-backbone rule, each with a
+  `<stem>.sha256` sidecar.
+
+A (slide, fm) pair counts as done only when both outputs exist on Drive. The paper's ensemble is
+the `features_dim` concatenation (6,144-d); the 768-d output is the shared interpolated space in
+which the ABMIL attention is computed.
+
 ## 5. The five backbones
 
 | FM | HF repo | Loader | Input px | patch_dim | slide_dim | Normalization |
@@ -139,8 +162,9 @@ step:
    `preprocess_patch_features` (which performs the virchow2 2560→1280 reduction), and feeds the
    tile set to the slide encoder (`elf_slide_encoder.pth`).
 3. The slide encoder is an attention pooling model: `model(x[1,N,C], lens)` returns
-   `features_dim [1, slide_dim]` (the pooled slide vector), a 768-d projection, and attention
-   weights over the tiles. Only `features_dim` is kept.
+   `features_dim [1, slide_dim]` (the pooled slide vector), a 768-d vector
+   (`features_768`), and attention weights over the tiles. The HPC path keeps only
+   `features_dim`; the Molab notebook keeps both (§4.5).
 4. The repo converts `features_dim` to the per-slide `.npy` here.
 
 So the handoff is the patch-feature h5: the repo produces them, ELF pools them, the repo consumes
