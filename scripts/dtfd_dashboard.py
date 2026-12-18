@@ -305,7 +305,7 @@ def render() -> str:
  .phase{{display:inline-block;padding:3px 10px;border-radius:12px;background:#1c2029;font-size:13px}}
 </style></head><body><div class="wrap">
 <h1>DTFD-Cell MIL (Zhang 2025) - Track D benchmark</h1>
-<div class="sub">{html.escape(VARIANT)} variant | 1,285 dev + 141 val + 577 CPTAC slides = {s['total']:,} | refreshes every 30 s</div>
+<div class="sub">{html.escape(VARIANT)} variant | 1,426 TCGA (1,285 dev + 141 val) + 577 CPTAC slides = {s['total']:,} | refreshes every 30 s</div>
 <div class="phase">{html.escape(s['phase'])}</div>
 <div class="num" style="margin-top:14px">{s['head']} <span style="font-size:16px;color:#8b93a1">/ {s['total']} {s['head_label']}</span></div>
 <div class="bar"><div class="fill"></div></div>
