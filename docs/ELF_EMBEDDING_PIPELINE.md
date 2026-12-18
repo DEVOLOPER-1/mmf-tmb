@@ -13,8 +13,11 @@ slide's tiles into per-tile features; ELF's slide encoder then pools those tiles
 slide vector; the five slide vectors are concatenated (6,144-d) and mean-pooled across a
 patient's slides. An optional 20-d HoVer-Net nuclear-morphology block can be appended (6,164-d).
 
-The unit of work is a slide. Track D has 2,003 slides across 1,664 patients (1,285 TCGA
-development + 141 validation + 577 CPTAC slides from 238 external-test patients).
+The unit of work is a slide. Track D contains 2,003 slides from 1,664 patients. TCGA patients have
+exactly one slide each, so the 1,426 TCGA slides are the 1,285 development and 141 validation
+patients. The 577 CPTAC-UCEC slides come from 238 external-test patients, and 164 of those patients
+have more than one slide. Counts are checked against `manifests/dataset_index.parquet` by
+`scripts/elf_completeness.py`.
 
 ## 2. Pipeline stages
 
@@ -172,28 +175,39 @@ the pooled result. The only ELF artifact used is the pretrained slide-encoder ch
 
 ## 7. Field of view (10x)
 
-The Track A tiles are 256×256 at 0.5 µm/px (20x). The default `FOV=10x` stitches 2×2 of these tiles
+The source tiles are 256×256 at 0.5 µm/px (20x). The default `FOV=10x` stitches 2×2 of these tiles
 into a 256 µm field, downsampled to 256×256 at 1.0 µm/px (dataset `track_d_10x`). This matches the
 field of view ELF's slide encoder was pretrained on and cuts single-GPU compute roughly 4× versus
 encoding raw 20x tiles (`FOV=20x`, dataset `track_d`). The stitching lives in `tiles.py`.
 
-## 8. Next steps
+## 8. Verification and remaining stages
 
-1. **Finish extraction.** The chunk chain (14 × 140-slide chunks + a final `LIMIT=0` mop-up)
-   encodes all 2,003 slides. The mop-up also runs the assembly.
-2. **Assemble the patient parquet.** `embed_elf.py` mean-pools slides to patients (6,144-d) and
-   fails closed on any missing patient/backbone. `upload_proposed.py` uploads it.
-3. **Run the NIC benchmark.** `mmf_tmb/proposed/pipeline.py` trains the MLP head under the frozen
-   Track D protocol: fit every data-dependent transform on training folds only, early-stop on the
-   141 validation patients, score the 238 CPTAC patients once. Nature-inspired feature selection /
-   hyperparameter search (`mmf_tmb/nic/`: GWO and GSK headline; ACO, GA, WOA, PSO secondary) runs
-   at an equal fitness budget (600 calls) against a matched random-search control and a
-   filter baseline (top-1,024 features by |Spearman|). Fitness is
-   `MAE − 0.3·Spearman + 0.05·(selected/available)`.
-4. **Score and report.** All metrics go through `mmf_tmb/evaluation.py` (patient-level, bootstrap
-   CIs). Results and comparison tables upload to `phase_2/Proposed_ELF_NIC_TrackD`.
+- Per-slide completeness, per backbone and per output, against the frozen index:
 
-## 9. Current run layout
+  ```
+  PYTHONPATH=. python scripts/elf_completeness.py --store <dir containing slide_npy/ and slide_npy_768/>
+  ```
+
+- Sanity check of `features_768` against `features_dim` for a few slides (cosine, norm, finiteness):
+
+  ```
+  PYTHONPATH=. python scripts/elf_sanity_check.py --dim-dir <dir>/slide_npy/conch --768-dir <dir>/slide_npy_768/conch --slides <slide_key> ...
+  ```
+
+- Patient-level assembly (`scripts/embed_elf.py`) and the NIC benchmark (`mmf_tmb/proposed/pipeline.py`)
+  run after both outputs are complete for every slide. Stage order and budgets are in
+  `docs/PROPOSED_APPROACH.md`.
+
+## 9. Logs
+
+`extraction_log.jsonl` is an append-only record of per-slide extraction calls. It is not a
+completeness record: a slide with no line is not necessarily missing, and a line does not prove both
+outputs were written. Records on Drive store numeric fields as strings (`"sec": "45.9"`, `"n_patches": "1132"`, and `"fms"`
+as a string list). The molab notebook writes JSON numbers and lists. No tracked code produces the
+string form, so its writer is unidentified (TODO(verify)). Parse with `float()` and `int()`, and
+derive completeness from the files on disk.
+
+## 10. Current run layout
 
 - Compute: gpu1, one A100 MIG `1g.20gb` slice per job (account cap), QOS allows one running job.
 - Node-local stores on gpu1 `/tmp`: `elf_tiles` (staged tiles), `elf_patch` (transient patch h5),

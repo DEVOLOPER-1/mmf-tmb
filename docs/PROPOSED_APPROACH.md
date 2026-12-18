@@ -19,8 +19,8 @@ Every variant is scored under Track D by `mmf_tmb/evaluation.py`, alongside CAMI
 | HoVer-Net (optional) | `hovernet` (`hv_*`) | 20 |
 
 Upstream ELF (Luo et al. 2026) pretrained `elf_slide_encoder.pth` on 10x patches (256 um field of
-view). Track A tiles are 256 px at 0.50 um/px (20x, 128 um field of view, 8,926,677 kept tiles
-across 2,003 slides). `scripts/extract_elf_tile_features.py` defaults to `--fov 10x`, stitching
+view). The source tiles are 256 px at 0.50 um/px (20x, 128 um field of view). The 2,003 Track D slides
+contain 8,926,677 tiles in total (sum of `n_tiles` over the 1,664 Track D patients in the index). `scripts/extract_elf_tile_features.py` defaults to `--fov 10x`, stitching
 adjacent 2x2 tiles into 512x512 canvases and downsampling to 256x256 at 1.0 um/px (`track_d_10x`).
 That matches ELF's pretrained field of view and cuts patch count and single-GPU compute roughly 4x,
 while `--fov 20x` (`track_d`) remains available without colliding with cached 20x files.
