@@ -30,6 +30,10 @@ class FMSpec:
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
+# Width of ELF's shared slide output `features` [1, 768] (the same attention pooled in the
+# interpolated 768-d space) for every backbone; the concatenated 5-backbone vector is 3,840-d.
+SLIDE_DIM_768 = 768
+
 FM_SPECS: dict[str, FMSpec] = {
     "uni": FMSpec(
         "uni", "uni", "MahmoodLab/UNI", "timm", 224, 1024, 1024,

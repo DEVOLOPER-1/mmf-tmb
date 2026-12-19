@@ -119,6 +119,18 @@ def test_evaluate_role_filtering(tmp_path: Path):
     check("as_dict serialises", set(ev.as_dict()) == {"metrics", "ci95"})
 
 
+def test_probability_score_threshold():
+    # a binary classifier's probability output is thresholded at 0.5, not at 10 mut/Mb
+    y = np.array([1, 2, 3, 20, 25, 30], dtype=float)
+    s = np.array([0.1, 0.2, 0.6, 0.9, 0.95, 0.4])
+    cls = classification_metrics(y, s)
+    check("prob pred uses 0.5", cls["positives"] == 3 and cls["sensitivity"] == 2 / 3
+          and cls["specificity"] == 2 / 3, str(cls))
+    cls_mut = classification_metrics(y, np.array([1, 2, 3, 20, 25, 9.0]))
+    check("mut/Mb pred still uses 10", cls_mut["sensitivity"] == 2 / 3 and cls_mut["specificity"] == 1.0,
+          str(cls_mut))
+
+
 def main():
     import tempfile
     with tempfile.TemporaryDirectory() as d:
@@ -130,6 +142,7 @@ def main():
         test_bootstrap_ci_shape()
         test_split_loading_and_guards(tmp)
         test_evaluate_role_filtering(tmp)
+        test_probability_score_threshold()
     print(f"\nall {PASS} evaluation tests passed")
 
 

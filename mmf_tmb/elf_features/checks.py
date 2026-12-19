@@ -15,9 +15,9 @@ from pathlib import Path
 import numpy as np
 import polars as pl
 
+from mmf_tmb.elf_features.specs import SLIDE_DIM_768
 from mmf_tmb.proposed.data import BACKBONES
 
-SLIDE_DIM_768 = 768
 DIM_SUBDIR = "slide_npy"
 DIM768_SUBDIR = "slide_npy_768"
 
