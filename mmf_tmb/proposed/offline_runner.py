@@ -454,7 +454,7 @@ def _unit_result(
         attribution = permutation_block_attribution(
             _predict_features,
             transformed,
-            to_log(data.tmb[validation_indices]),
+            to_log(data.tmb[validation_indices], transform="log10_eps"),
             block_ranges,
             block_names,
             fold=f"fold_{outer_fold}",
@@ -506,7 +506,7 @@ def _fit_from_selection(
     )
     predicted_log, model = fit_predict(
         z_train,
-        to_log(data.tmb[train_indices]),
+        to_log(data.tmb[train_indices], transform="log10_eps"),
         [z_target],
         head_config,
         max_epochs=100,
@@ -987,9 +987,9 @@ def _prediction_row(
         "binary_key": config.binary_key or "",
         "continuous_key": config.continuous_key or "",
         "y_true_tmb": float(data.tmb[index]),
-        "y_true_log": float(to_log(np.asarray([data.tmb[index]]))[0]),
+        "y_true_log": float(to_log(np.asarray([data.tmb[index]]), transform="log10_eps")[0]),
         "y_pred_log": float(prediction_log),
-        "y_pred_tmb": float(from_log(np.asarray([prediction_log]))[0]),
+        "y_pred_tmb": float(from_log(np.asarray([prediction_log]), transform="log10_eps")[0]),
     }
 
 

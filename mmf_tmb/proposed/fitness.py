@@ -5,7 +5,7 @@ external cohort are never passed in, which `tests/test_proposed_leakage.py` chec
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.stats import rankdata
@@ -25,9 +25,10 @@ SMALL_BLOCK_EXEMPT_WIDTH = 32  # HoVer-Net (20-d) is never truncated by proporti
 
 
 def spearman(a: np.ndarray, b: np.ndarray) -> float:
-    if len(a) < 3 or np.ptp(a) == 0 or np.ptp(b) == 0:
+    if len(a) < 2 or np.ptp(a) == 0 or np.ptp(b) == 0:
         return 0.0
-    return float(np.corrcoef(rankdata(a), rankdata(b))[0, 1])
+    value = float(np.corrcoef(rankdata(a), rankdata(b))[0, 1])
+    return value if np.isfinite(value) else 0.0
 
 
 def column_spearman(x: np.ndarray, y: np.ndarray) -> np.ndarray:
@@ -121,6 +122,13 @@ class InnerFold:
     y_train: np.ndarray
     x_valid: np.ndarray
     y_valid: np.ndarray
+    cohort_train: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=str))
+    cohort_valid: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=str))
+    cohort_fit: np.ndarray | None = None
+    cohort_es: np.ndarray | None = None
+    train_indices: np.ndarray | None = None
+    fit_indices: np.ndarray | None = None
+    valid_indices: np.ndarray | None = None
     x_fit: np.ndarray | None = None
     y_fit: np.ndarray | None = None
     x_es: np.ndarray | None = None
@@ -173,6 +181,13 @@ def make_inner_folds(
                 y_train=y_log[tr],
                 x_valid=z_va,
                 y_valid=y_log[va],
+                cohort_train=np.asarray(cohort, dtype=str)[tr] if cohort is not None else np.full(len(tr), "UNKNOWN"),
+                cohort_valid=np.asarray(cohort, dtype=str)[va] if cohort is not None else np.full(len(va), "UNKNOWN"),
+                cohort_fit=(np.asarray(cohort, dtype=str)[tr][fit_i] if cohort is not None else np.full(len(fit_i), "UNKNOWN")),
+                cohort_es=(np.asarray(cohort, dtype=str)[tr][es_i] if cohort is not None else np.full(len(es_i), "UNKNOWN")),
+                train_indices=tr,
+                fit_indices=tr[fit_i],
+                valid_indices=va,
                 x_fit=z_tr[fit_i],
                 y_fit=y_log[tr][fit_i],
                 x_es=z_tr[es_i],
@@ -246,6 +261,10 @@ class InnerCV:
         *,
         has_hovernet: bool = False,
         hovernet_slice: slice | None = None,
+        search_objective: str = "organ_centered",
+        loss: str = "huber",
+        huber_delta: float = 1.0,
+        fm_only_mask: bool = False,
     ):
         self.folds = folds
         self.lam = lam
@@ -253,13 +272,54 @@ class InnerCV:
         self.seed = seed
         self.has_hovernet = has_hovernet
         self.hovernet_slice = hovernet_slice
+        if search_objective not in {"ucec_only", "organ_centered", "pooled_stratified"}:
+            raise ValueError(f"Unknown search objective: {search_objective}")
+        self.search_objective = search_objective
+        self.loss = loss
+        self.huber_delta = huber_delta
+        self.fm_only_mask = fm_only_mask
+        self.n_fm = folds[0].x_train.shape[1] - (20 if hovernet_slice is not None else 0)
         self.n_calls = 0
 
+        self._cohort_means: list[dict[str, float]] = []
+        self._global_means: list[float] = []
         self._x_fit = [f.x_fit if f.x_fit is not None else f.x_train for f in folds]
-        self._y_fit = [f.y_fit if f.y_fit is not None else f.y_train for f in folds]
+        self._y_fit = []
+        self._y_es = []
+        for f, y_fit, y_es in zip(
+            folds,
+            [f.y_fit if f.y_fit is not None else f.y_train for f in folds],
+            [f.y_es if f.y_es is not None else f.y_valid for f in folds],
+            strict=True,
+        ):
+            labels_fit = f.cohort_fit if f.cohort_fit is not None else f.cohort_train
+            means = {
+                str(c): float(np.mean(y_fit[labels_fit == c]))
+                for c in np.unique(labels_fit)
+                if np.any(labels_fit == c)
+            }
+            global_mean = float(np.mean(y_fit))
+            self._cohort_means.append(means)
+            self._global_means.append(global_mean)
+            self._y_fit.append(
+                np.asarray(y_fit) - np.array([means.get(str(c), global_mean) for c in labels_fit])
+                if search_objective == "organ_centered" else np.asarray(y_fit)
+            )
+            labels_es = f.cohort_es if f.cohort_es is not None else f.cohort_train
+            self._y_es.append(
+                np.asarray(y_es) - np.array([means.get(str(c), global_mean) for c in labels_es])
+                if search_objective == "organ_centered" else np.asarray(y_es)
+            )
         self._x_es = [f.x_es if f.x_es is not None else f.x_valid for f in folds]
-        self._y_es = [f.y_es if f.y_es is not None else f.y_valid for f in folds]
         self._x_val = [f.x_valid for f in folds]
+
+    def _full_mask(self, mask: np.ndarray) -> np.ndarray:
+        mask = np.asarray(mask, dtype=bool)
+        if self.hovernet_slice is None or not self.fm_only_mask:
+            return mask
+        full = np.ones(self.folds[0].x_train.shape[1], dtype=bool)
+        full[: self.n_fm] = mask
+        return full
 
     def _apply_alpha(self, x: np.ndarray, alpha: float) -> np.ndarray:
         if self.hovernet_slice is None or abs(alpha - 1.0) < 1e-9:
@@ -270,45 +330,97 @@ class InnerCV:
 
     def _score_preds(self, fold_preds: list[np.ndarray], mask: np.ndarray) -> float:
         maes, rhos = [], []
-        for pred, f in zip(fold_preds, self.folds, strict=True):
-            maes.append(float(np.mean(np.abs(pred - f.y_valid))))
-            rhos.append(spearman(pred, f.y_valid))
-        return float(np.mean(maes) - 0.3 * np.mean(rhos) + self.lam * float(np.mean(mask)))
+        for fold_idx, (pred, f) in enumerate(zip(fold_preds, self.folds, strict=True)):
+            if self.search_objective == "organ_centered":
+                pred = pred + np.array([
+                    self._cohort_means[fold_idx].get(str(c), self._global_means[fold_idx])
+                    for c in f.cohort_valid
+                ])
+            if self.search_objective == "ucec_only":
+                valid = f.cohort_valid == "TCGA-UCEC"
+                if not valid.any():
+                    continue
+                pred, truth = pred[valid], f.y_valid[valid]
+                maes.append(float(np.mean(np.abs(pred - truth))))
+                rhos.append(spearman(pred, truth))
+            elif self.search_objective == "organ_centered":
+                for cohort_name in np.unique(f.cohort_valid):
+                    idx = f.cohort_valid == cohort_name
+                    truth, cohort_pred = f.y_valid[idx], pred[idx]
+                    if len(truth) < 2 or np.ptp(truth) == 0:
+                        continue
+                    maes.append(float(np.mean(np.abs(cohort_pred - truth))))
+                    if np.ptp(cohort_pred) > 0:
+                        rhos.append(spearman(cohort_pred, truth))
+            else:
+                maes.append(float(np.mean(np.abs(pred - f.y_valid))))
+                rhos.append(spearman(pred, f.y_valid))
+        if not maes:
+            return float("inf")
+        rho = float(np.mean(rhos)) if rhos else 0.0
+        return float(np.mean(maes) - 0.3 * rho + self.lam * float(np.mean(mask)))
 
     def score(self, mask: np.ndarray, cfg: HeadConfig = DEFAULT_HEAD) -> float:
         self.n_calls += 1
         mask = np.asarray(mask, dtype=bool)
+        full_mask = self._full_mask(mask)
         maes, rhos = [], []
-        for f in self.folds:
+        for fold_idx, f in enumerate(self.folds):
             x_tr = self._apply_alpha(f.x_fit if f.x_fit is not None else f.x_train, cfg.alpha_hover)
-            y_tr = f.y_fit if f.y_fit is not None else f.y_train
+            y_tr = self._y_fit[fold_idx]
             x_es = self._apply_alpha(f.x_es, cfg.alpha_hover) if f.x_es is not None else None
-            val_arg = (x_es[:, mask], f.y_es) if (x_es is not None and f.y_es is not None) else None
+            val_arg = (x_es[:, full_mask], self._y_es[fold_idx]) if (x_es is not None and f.y_es is not None) else None
             x_va = self._apply_alpha(f.x_valid, cfg.alpha_hover)
+            cfg = replace(cfg, loss=self.loss, huber_delta=self.huber_delta)
             (pred,) = fit_predict(
-                x_tr[:, mask],
+                x_tr[:, full_mask],
                 y_tr,
-                [x_va[:, mask]],
+                [x_va[:, full_mask]],
                 cfg,
                 val=val_arg,
                 max_epochs=self.max_epochs,
                 seed=self.seed,
             )
-            maes.append(float(np.mean(np.abs(pred - f.y_valid))))
-            rhos.append(spearman(pred, f.y_valid))
+            if self.search_objective == "organ_centered":
+                pred += np.array([
+                    self._cohort_means[fold_idx].get(str(c), self._global_means[fold_idx])
+                    for c in f.cohort_valid
+                ])
+            if self.search_objective == "ucec_only":
+                valid = f.cohort_valid == "TCGA-UCEC"
+                if valid.any():
+                    maes.append(float(np.mean(np.abs(pred[valid] - f.y_valid[valid]))))
+                    rhos.append(spearman(pred[valid], f.y_valid[valid]))
+            elif self.search_objective == "organ_centered":
+                for c in np.unique(f.cohort_valid):
+                    idx = f.cohort_valid == c
+                    if idx.sum() >= 2 and np.ptp(f.y_valid[idx]) > 0:
+                        maes.append(float(np.mean(np.abs(pred[idx] - f.y_valid[idx]))))
+                        if np.ptp(pred[idx]) > 0:
+                            rhos.append(spearman(pred[idx], f.y_valid[idx]))
+            else:
+                maes.append(float(np.mean(np.abs(pred - f.y_valid))))
+                rhos.append(spearman(pred, f.y_valid))
+        if not maes:
+            return float("inf")
+        if self.search_objective == "pooled_stratified":
+            return float(np.mean(maes) - 0.3 * np.mean(rhos) + self.lam * float(mask.mean()))
+        return float(np.mean(maes) - 0.3 * (np.mean(rhos) if rhos else 0.0) + self.lam * float(mask.mean()))
         return float(np.mean(maes) - 0.3 * np.mean(rhos) + self.lam * float(mask.mean()))
 
     def batch_masks(self, masks: np.ndarray, cfg: HeadConfig = DEFAULT_HEAD) -> np.ndarray:
         masks = np.asarray(masks, dtype=bool)
         self.n_calls += len(masks)
+        full_masks = np.asarray([self._full_mask(mask) for mask in masks], dtype=bool)
         cfgs = [cfg] * len(masks)
+        cfgs = [replace(c, loss=self.loss, huber_delta=self.huber_delta) for c in cfgs]
         all_preds = fit_predict_batched(
             self._x_fit,
             self._y_fit,
             self._x_es,
             self._y_es,
             self._x_val,
-            masks,
+            full_masks,
             cfgs,
             max_epochs=self.max_epochs,
             seed=self.seed,
@@ -320,8 +432,10 @@ class InnerCV:
 
     def batch_cfgs(self, mask: np.ndarray, cfgs: list[HeadConfig]) -> np.ndarray:
         mask = np.asarray(mask, dtype=bool)
+        full_mask = self._full_mask(mask)
         self.n_calls += len(cfgs)
-        masks = np.repeat(mask[None, :], len(cfgs), axis=0)
+        masks = np.repeat(full_mask[None, :], len(cfgs), axis=0)
+        cfgs = [replace(c, loss=self.loss, huber_delta=self.huber_delta) for c in cfgs]
         all_preds = fit_predict_batched(
             self._x_fit,
             self._y_fit,

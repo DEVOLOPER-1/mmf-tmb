@@ -127,4 +127,6 @@ def run_bilevel(
         total += res_a.n_evals + res_b.n_evals
 
     assert best_mask is not None
+    assert sum(stage_budgets) == budget, f"stage_budgets sum {sum(stage_budgets)} != {budget}"
+    assert total == budget, f"bilevel consumed {total} evals, budget is {budget}"
     return BilevelResult(best_mask, best_phi, best_fitness, total, stages, history)

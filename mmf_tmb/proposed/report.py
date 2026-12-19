@@ -16,12 +16,12 @@ from mmf_tmb.evaluation import (
     Evaluation,
     bootstrap_ci,
     classification_metrics,
-    evaluate,
     load_splits,
     regression_metrics,
 )
 from mmf_tmb.nic.citations import citations_for_keys
 from mmf_tmb.proposed.data import Dataset
+from mmf_tmb.proposed.head import _HIDDEN_CHOICES, DEFAULT_HEAD, encode
 from mmf_tmb.proposed.pipeline import Arm, ArmOutput, RunConfig, run_arm
 from mmf_tmb.proposed.stats import jaccard_stability, paired_vs_reference
 
@@ -57,12 +57,53 @@ def score(preds: pl.DataFrame, splits: pl.DataFrame, n_boot: int = 1000) -> dict
     for src in fold_sources:
         df = preds.filter(pl.col("source") == src)
         y, s = df["y_true"].to_numpy(), df["y_score"].to_numpy()
-        out["folds"][src] = {**regression_metrics(y, s), **classification_metrics(y, s)}
+        threshold_youden = float(df["threshold_youden"][0]) if "threshold_youden" in df.columns else None
+        threshold_maxf1 = float(df["threshold_maxf1"][0]) if "threshold_maxf1" in df.columns else None
+        out["folds"][src] = {
+            **regression_metrics(
+                y, s,
+                df["y_true_y"].to_numpy() if "y_true_y" in df.columns else None,
+                df["y_score_y"].to_numpy() if "y_score_y" in df.columns else None,
+            ),
+            **classification_metrics(
+                y, s, probability=False,
+                threshold_youden=threshold_youden, threshold_maxf1=threshold_maxf1,
+            ),
+            "threshold_youden": threshold_youden,
+            "threshold_maxf1": threshold_maxf1,
+        }
 
     oof = preds.filter(pl.col("source").str.starts_with("fold_"))
     if oof.height >= 3:
-        ev_dev, missing_dev = evaluate(oof, splits, "development", n_boot=n_boot)
-        out["development"] = {**ev_dev.as_dict(), "patients_missing_predictions": missing_dev}
+        y_oof, s_oof = oof["y_true"].to_numpy(), oof["y_score"].to_numpy()
+        threshold_youden = float(np.median(oof["threshold_youden"].to_numpy())) if "threshold_youden" in oof.columns else None
+        threshold_maxf1 = float(np.median(oof["threshold_maxf1"].to_numpy())) if "threshold_maxf1" in oof.columns else None
+        development_ids = set(
+            splits.filter(pl.col("role") == "development")["patient_id"].to_list()
+        )
+        missing_dev = len(development_ids - set(oof["patient_id"].to_list()))
+        out["development"] = {
+            "metrics": {
+                **regression_metrics(
+                    y_oof, s_oof,
+                    oof["y_true_y"].to_numpy() if "y_true_y" in oof.columns else None,
+                    oof["y_score_y"].to_numpy() if "y_score_y" in oof.columns else None,
+                ),
+                **classification_metrics(
+                    y_oof,
+                    s_oof,
+                    probability=False,
+                    threshold_youden=threshold_youden,
+                    threshold_maxf1=threshold_maxf1,
+                ),
+            },
+            "ci95": {k: list(v) for k, v in bootstrap_ci(
+                y_oof, s_oof, n_boot=n_boot, probability=False
+            ).items()},
+            "patients_missing_predictions": missing_dev,
+            "threshold_youden": threshold_youden,
+            "threshold_maxf1": threshold_maxf1,
+        }
         if "cohort" in splits.columns:
             ucec_ids = set(
                 splits.filter(
@@ -73,8 +114,20 @@ def score(preds: pl.DataFrame, splits: pl.DataFrame, n_boot: int = 1000) -> dict
             if ucec_df.height >= 3:
                 yu, su = ucec_df["y_true"].to_numpy(), ucec_df["y_score"].to_numpy()
                 ev_u = Evaluation(
-                    metrics={**regression_metrics(yu, su), **classification_metrics(yu, su)},
-                    ci=bootstrap_ci(yu, su, n_boot=n_boot, seed=0),
+                    metrics={
+                        **regression_metrics(
+                            yu, su,
+                            ucec_df["y_true_y"].to_numpy() if "y_true_y" in ucec_df.columns else None,
+                            ucec_df["y_score_y"].to_numpy() if "y_score_y" in ucec_df.columns else None,
+                        ),
+                        **classification_metrics(
+                            yu, su,
+                            threshold_youden=threshold_youden,
+                            threshold_maxf1=threshold_maxf1,
+                            probability=False,
+                        ),
+                    },
+                    ci=bootstrap_ci(yu, su, n_boot=n_boot, seed=0, probability=False),
                 )
                 out["development_ucec"] = {
                     **ev_u.as_dict(),
@@ -85,8 +138,29 @@ def score(preds: pl.DataFrame, splits: pl.DataFrame, n_boot: int = 1000) -> dict
         df = preds.filter(pl.col("source") == role)
         if df.height == 0:
             continue
-        ev, missing = evaluate(df, splits, role, n_boot=n_boot)
-        out[role] = {**ev.as_dict(), "patients_missing_predictions": missing}
+        y, s = df["y_true"].to_numpy(), df["y_score"].to_numpy()
+        threshold_youden = float(df["threshold_youden"][0]) if "threshold_youden" in df.columns else None
+        threshold_maxf1 = float(df["threshold_maxf1"][0]) if "threshold_maxf1" in df.columns else None
+        role_ids = set(splits.filter(pl.col("role") == role)["patient_id"].to_list())
+        missing = len(role_ids - set(df["patient_id"].to_list()))
+        ci = bootstrap_ci(y, s, n_boot=n_boot, probability=False)
+        out[role] = {
+            "metrics": {
+                **regression_metrics(
+                    y, s,
+                    df["y_true_y"].to_numpy() if "y_true_y" in df.columns else None,
+                    df["y_score_y"].to_numpy() if "y_score_y" in df.columns else None,
+                ),
+                **classification_metrics(
+                    y, s, probability=False,
+                    threshold_youden=threshold_youden, threshold_maxf1=threshold_maxf1,
+                ),
+            },
+            "ci95": {k: list(v) for k, v in ci.items()},
+            "patients_missing_predictions": missing,
+            "threshold_youden": threshold_youden,
+            "threshold_maxf1": threshold_maxf1,
+        }
     return _sanitize_json(out)
 
 
@@ -138,6 +212,7 @@ def _can_resume(out: Path, expected_manifest: dict, *, require_shap: bool = Fals
         "hovernet_sha256",
         "backbones",
         "n_patients",
+        "phi_bounds",
     )
     return all(prev.get(k) == expected_manifest.get(k) for k in keys)
 
@@ -188,6 +263,16 @@ def run_and_write(
         "backbones": block_widths,
         "n_patients": int(len(data.patient_ids)),
         "git_sha": _git_sha(),
+        "target_transform": cfg.target_transform,
+        "phi_bounds": {
+            "hidden_choices": list(_HIDDEN_CHOICES),
+            "dropout": [0.05, 0.70],
+            "lr": [10.0**-4.5, 1.0e-2],
+            "weight_decay": [1.0e-7, 1.0],
+            "alpha_hover": [0.10, 10.0],
+            "default_head": asdict(DEFAULT_HEAD),
+            "default_u0": encode(DEFAULT_HEAD, has_hovernet=data.has_hovernet).tolist(),
+        },
     }
 
     if not overwrite and _can_resume(out, manifest, require_shap=collect_shap):
@@ -215,15 +300,23 @@ def run_and_write(
         collect_shap=collect_shap,
     )
     result.preds.write_csv(out / "patient_preds.csv")
+    manifest["max_cap"] = {k: r.max_cap for k, r in result.reports.items()}
     scores = score(result.preds, load_splits(split_path), n_boot)
     reports = {
         k: {
             "n_selected": r.n_selected,
+            "n_selected_fm": r.n_selected_fm,
+            "n_selected_hovernet": r.n_selected_hovernet,
+            "n_selected_total": r.n_selected_total,
             "head": asdict(r.head),
             "search_evals": r.search_evals,
             "history": r.history,
             "selected": r.selected.tolist(),
             "seconds": round(r.seconds, 1),
+            "max_cap": r.max_cap,
+            "target_transform": r.target_transform,
+            "threshold_youden": r.threshold_youden,
+            "threshold_maxf1": r.threshold_maxf1,
         }
         for k, r in result.reports.items()
     }
@@ -273,7 +366,7 @@ def _log_summary(arm: Arm, cfg: RunConfig, scores: dict, reports: dict) -> None:
         "cv_spearman": summary.get("spearman", (float("nan"), 0.0))[0],
         "cv_spearman_sd": summary.get("spearman", (0.0, float("nan")))[1],
         "cv_mae": summary.get("mae", (float("nan"), 0.0))[0],
-        "n_selected_final": reports["final"]["n_selected"],
+        "n_selected_final": reports["final"]["n_selected_total"],
         "jaccard_stability": jaccard_stability(selections),
     }
     if "spearman" in oof:
@@ -291,7 +384,7 @@ def _log_summary(arm: Arm, cfg: RunConfig, scores: dict, reports: dict) -> None:
 def write_cross_arm_tables(
     results: dict[str, dict],
     out_dir: str | Path,
-    reference: str = "filter",
+    reference: str = "transfer_l2sp",
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Write `ablation_results_summary.csv` and `paired_vs_reference.csv` under `out_dir`."""
     out = Path(out_dir)
@@ -330,7 +423,7 @@ def write_cross_arm_tables(
                 "cptac_auroc": ext.get("auroc"),
                 "cptac_auprc": ext.get("auprc"),
                 "cptac_mae": ext.get("mae"),
-                "n_selected_final": reps["final"]["n_selected"],
+                "n_selected_final": reps["final"].get("n_selected_total", reps["final"]["n_selected"]),
                 "jaccard_stability": jaccard_stability(selections),
             }
         )

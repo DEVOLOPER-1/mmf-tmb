@@ -19,11 +19,12 @@ class HeadConfig:
     weight_decay: float = 1e-2
     alpha_hover: float = 1.0
     l2sp_lambda: float = 0.0
+    loss: str = "huber"
+    huber_delta: float = 1.0
 
 
 DEFAULT_HEAD = HeadConfig()
 _HIDDEN_CHOICES = (16, 32, 64, 128, 256)
-_ALPHA_LO, _ALPHA_HI = 0.2, 5.0
 
 PHI_DIM = 4
 PHI_DIM_HOVER = 5
@@ -33,19 +34,34 @@ def phi_dim(has_hovernet: bool = False) -> int:
     return PHI_DIM_HOVER if has_hovernet else PHI_DIM
 
 
+def _manual_loss(pred, target, loss: str, huber_delta: float):
+    import torch
+
+    residual = pred - target
+    if loss == "huber":
+        abs_residual = residual.abs()
+        return torch.where(
+            abs_residual < huber_delta,
+            0.5 * residual.square(),
+            huber_delta * (abs_residual - 0.5 * huber_delta),
+        )
+    if loss == "mse":
+        return residual.square()
+    raise ValueError(f"Unknown loss: {loss}")
+
+
 def decode(phi: np.ndarray, has_hovernet: bool = False) -> HeadConfig:
-    """Map a unit-cube point to a head configuration. lr, weight decay, and alpha_hover are log-scaled."""
+    """Map a unit-cube point to the active head search bounds."""
     phi = np.clip(np.asarray(phi, dtype=float), 0.0, 1.0)
-    hidden = _HIDDEN_CHOICES[min(int(phi[0] * len(_HIDDEN_CHOICES)), len(_HIDDEN_CHOICES) - 1)]
+    hidden = _HIDDEN_CHOICES[min(4, int(phi[0] * 5))]
     alpha_hover = 1.0
     if has_hovernet and len(phi) >= 5:
-        lo, hi = np.log10(_ALPHA_LO), np.log10(_ALPHA_HI)
-        alpha_hover = float(10.0 ** (lo + phi[4] * (hi - lo)))
+        alpha_hover = float(10.0 ** (-1.0 + phi[4] * 2.0))
     return HeadConfig(
         hidden=hidden,
-        dropout=float(0.5 * phi[1]),
-        lr=float(10.0 ** (-4.0 + 2.0 * phi[2])),  # 1e-4 .. 1e-2
-        weight_decay=float(10.0 ** (-5.0 + 4.0 * phi[3])),  # 1e-5 .. 1e-1
+        dropout=float(0.05 + phi[1] * 0.65),
+        lr=float(10.0 ** (-4.5 + phi[2] * 2.5)),
+        weight_decay=float(10.0 ** (-7.0 + phi[3] * 7.0)),
         alpha_hover=alpha_hover,
     )
 
@@ -55,12 +71,11 @@ def encode(cfg: HeadConfig, has_hovernet: bool = False) -> np.ndarray:
     diffs = [abs(cfg.hidden - h) for h in _HIDDEN_CHOICES]
     h_idx = int(np.argmin(diffs))
     p0 = (h_idx + 0.5) / len(_HIDDEN_CHOICES)
-    p1 = float(np.clip(cfg.dropout / 0.5, 0.0, 1.0))
-    p2 = float(np.clip((np.log10(max(cfg.lr, 1e-8)) + 4.0) / 2.0, 0.0, 1.0))
-    p3 = float(np.clip((np.log10(max(cfg.weight_decay, 1e-8)) + 5.0) / 4.0, 0.0, 1.0))
+    p1 = float(np.clip((cfg.dropout - 0.05) / 0.65, 0.0, 1.0))
+    p2 = float(np.clip((np.log10(max(cfg.lr, 1e-300)) + 4.5) / 2.5, 0.0, 1.0))
+    p3 = float(np.clip((np.log10(max(cfg.weight_decay, 1e-300)) + 7.0) / 7.0, 0.0, 1.0))
     if has_hovernet:
-        lo, hi = np.log10(_ALPHA_LO), np.log10(_ALPHA_HI)
-        p4 = float(np.clip((np.log10(max(cfg.alpha_hover, 1e-8)) - lo) / (hi - lo), 0.0, 1.0))
+        p4 = float(np.clip((np.log10(max(cfg.alpha_hover, 1e-300)) + 1.0) / 2.0, 0.0, 1.0))
         return np.array([p0, p1, p2, p3, p4], dtype=float)
     return np.array([p0, p1, p2, p3], dtype=float)
 
@@ -158,7 +173,12 @@ def fit_predict(
             anchor_t = {k: t.detach().clone() for k, t in loaded.items()}
 
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-    loss_fn = nn.SmoothL1Loss()
+    if cfg.loss == "huber":
+        loss_fn = nn.HuberLoss(delta=cfg.huber_delta)
+    elif cfg.loss == "mse":
+        loss_fn = nn.MSELoss()
+    else:
+        raise ValueError(f"Unknown loss: {cfg.loss}")
     best, best_state, stale = float("inf"), None, 0
 
     for epoch in range(1, max_epochs + 1):
@@ -362,7 +382,9 @@ def fit_predict_batched(
 
         for epoch in range(1, max_epochs + 1):
             pred_f = _forward(xf, training=True)
-            elem_f = F.smooth_l1_loss(pred_f, yf, reduction="none") * vf
+            elem_f = _manual_loss(
+                pred_f, yf, cfgs[c_indices[0]].loss, cfgs[c_indices[0]].huber_delta
+            ) * vf
             loss_per = elem_f.sum(dim=1) / vf_denom
             total_loss = loss_per.sum()
             grads = torch.autograd.grad(total_loss, params)
@@ -385,7 +407,9 @@ def fit_predict_batched(
                 with torch.no_grad():
                     active = stale < patience
                     pred_e = _forward(xe, training=False)
-                    elem_e = F.smooth_l1_loss(pred_e, ye, reduction="none") * ve
+                    elem_e = _manual_loss(
+                        pred_e, ye, cfgs[c_indices[0]].loss, cfgs[c_indices[0]].huber_delta
+                    ) * ve
                     es_loss = elem_e.sum(dim=1) / ve_denom
                     improved = active & (es_loss < (best_loss - 1e-6))
                     if improved.any():
@@ -485,6 +509,8 @@ def fit_predict_transfer(
         weight_decay=cfg.weight_decay,
         alpha_hover=cfg.alpha_hover,
         l2sp_lambda=l2sp_lambda,
+        loss=cfg.loss,
+        huber_delta=cfg.huber_delta,
     )
     return fit_predict(
         xt2,

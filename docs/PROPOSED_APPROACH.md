@@ -3,7 +3,8 @@
 The proposed method predicts continuous TMB from H&E slides alone. Each patient is represented by
 concatenated ELF slide vectors from five tile backbones (6,144 features), with optional 20-d
 HoVer-Net nuclear morphology features derived from the same H&E tile corpus (6,164 features total).
-A compact MLP maps that representation to `log10(TMB + 0.001)`. Nature-inspired algorithms select
+A compact MLP maps that representation to a configurable transformed TMB target (`log1p` by
+default, or `log10_eps`). Nature-inspired algorithms select
 feature subsets, tune head hyperparameters, or alternate between both at equal evaluation budget.
 Every variant is scored under Track D by `mmf_tmb/evaluation.py`, alongside CAMIL and DTFD-Cell.
 
@@ -53,16 +54,27 @@ Folds, roles, and scoring follow the Track D contract in `splits/track_d.csv`.
    pre-filtering and ACO heuristics rank columns by within-cohort absolute Spearman, small blocks
    (`width <= 32`, including HoVer-Net) are exempt from proportional truncation, and every run
    reports within-`TCGA-UCEC` OOF alongside pooled development OOF and external `CPTAC-UCEC`.
-4. Final refit trains on all 1,285 development patients, early-stops on the 141 `validation`
-   patients, and predicts the 238 `CPTAC-UCEC` external test patients once.
+4. Final refit trains and early-stops on development patients only, predicts the 141 `validation`
+   patients, and predicts the 238 `CPTAC-UCEC` external test patients once. External predictions
+   use the median threshold calibrated from the outer training-fold inner-OOF predictions.
 
-Inner-CV fitness in log10(TMB + 0.001) space is:
+Inner-CV fitness defaults to organ-centered training targets and macro-averaged within-cohort
+validation metrics. `search_objective="ucec_only"` scores validation rows only in TCGA-UCEC while
+keeping pooled development training; `"pooled_stratified"` retains the pooled ablation formula:
 
-`F = MAE - 0.3 * Spearman + 0.05 * (selected / available)`
+`F = mean(inner MAE) - 0.3 * mean(inner Spearman) + lambda * (selected FM / available FM)`
+
+All three objectives use development patients only; validation and CPTAC rows are excluded from
+inner folds and threshold calibration. Fixed TMB-high reporting remains at 10 mut/Mb, with
+Youden and max-F1 thresholds calibrated from training-side inner OOF predictions.
 
 `InnerCV` evaluates candidate populations in parallel via `torch.bmm` (`fit_predict_batched`),
 evaluating `pop x inner_k` compact MLPs together with per-member early stopping on a pre-split
 85/15 inner training partition.
+The head uses Huber loss (`delta=1`) by default, with MSE available as an ablation. Search bounds
+are hidden width `{16, 32, 64, 128, 256}`, dropout `[0.05, 0.70]`, learning rate
+`[10^-4.5, 10^-2]`, weight decay `[10^-7, 1]`, and (when HoVer-Net is present)
+`alpha_hover` `[0.1, 10]`.
 
 ## Benchmark arms
 
@@ -84,8 +96,10 @@ comparison via `UTERUS_ARMS` or the notebook selector.
 | `bilevel_gwo`, `bilevel_gsk` | stateful alternating mask and hyperparameters (base comparators) | bGWO1/GSK + PSO |
 | `hovernet_only` | none, 20-d HoVer-Net block only (when provided) | default MLP |
 
-Every searched arm gets the same fitness budget (600 evaluations by default) and minimum feature
-support (`min_features=8`). Multi-objective variants (`imowoa`, `emofs`) decompose the already
+Every searched arm gets exactly the same fitness budget (600 evaluations by default) and minimum feature
+support (`min_features=8`); bilevel stages distribute any remainder to earlier stages. With
+HoVer-Net present, binary chromosomes cover FM columns only and all 20 HoVer-Net columns remain
+included outside the sparsity penalty. Multi-objective variants (`imowoa`, `emofs`) decompose the already
 evaluated scalar fitness into `(MAE - 0.3 * Spearman, selected / available)` with zero extra model
 fits, keeping evaluation counts identical across every arm. Bilevel runs keep persistent optimiser
 instances across cycles so ACO pheromones, Pareto archives, and PSO velocities carry forward
