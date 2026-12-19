@@ -118,10 +118,10 @@ blocks in `BACKBONES` order (uni, conch, gigapath, virchow2, h0):
 The model target is `y = log10(TMB + 1e-3)`; the inverse is `max(0, 10**y - 1e-3)`. The fixed
 clinical TMB-high cutoff is 10 mut/Mb (never tuned).
 
-### 4.5 Second output — `features_768` (Molab dual-output version)
+### 4.5 Second output — `features_768` (dual-output store)
 
-The `ELFSlideEncoder` forward returns `(features_dim, features_768, attention)`. The Molab
-notebook (`notebooks/molab/TCGA_UCEC_ELF_Molab.py`) stores **both** embedding outputs:
+The `ELFSlideEncoder` forward returns `(features_dim, features_768, attention)`. Both embedding
+outputs are stored for every slide:
 
 - per slide: `slide_npy/<fm>/<slide_key>.npy` (features_dim, `(slide_dim,)`) and
   `slide_npy_768/<fm>/<slide_key>.npy` (features_768, `(768,)`);
@@ -129,6 +129,12 @@ notebook (`notebooks/molab/TCGA_UCEC_ELF_Molab.py`) stores **both** embedding ou
   `elf_patient_embeddings_10x_768.parquet` (features_768 concat, 5 × 768 = **3,840-d**, columns
   `<fm>_0 … <fm>_767` per backbone in `FM_ORDER`), same mean-pool-per-backbone rule, each with a
   `<stem>.sha256` sidecar.
+
+The Molab notebook (`notebooks/molab/TCGA_UCEC_ELF_Molab.py`) writes both outputs; the cluster
+path writes `features_dim` by default and both with `scripts/elf_h5_to_npy.py --out-dir-768`
+(`scripts/embed_elf.py --mode 768` for the 3,840-d parquet). `scripts/run_finish_elf_768.sbatch`
+used that path on gpu1 (2026-12-19) to complete the 25 CPTAC slides the Molab run had left
+missing in `slide_npy_768` (all five backbones).
 
 A (slide, fm) pair counts as done only when both outputs exist on Drive. The paper's ensemble is
 the `features_dim` concatenation (6,144-d); the 768-d output is the shared interpolated space in
@@ -162,9 +168,9 @@ step:
    tile set to the slide encoder (`elf_slide_encoder.pth`).
 3. The slide encoder is an attention pooling model: `model(x[1,N,C], lens)` returns
    `features_dim [1, slide_dim]` (the pooled slide vector), a 768-d vector
-   (`features_768`), and attention weights over the tiles. The HPC path keeps only
-   `features_dim`; the Molab notebook keeps both (§4.5).
-4. The repo converts `features_dim` to the per-slide `.npy` here.
+   (`features_768`), and attention weights over the tiles. The converter writes `features_dim` by
+   default and both outputs with `--out-dir-768` (§4.5).
+4. The repo converts the pooled outputs to per-slide `.npy` here.
 
 So the handoff is the patch-feature h5: the repo produces them, ELF pools them, the repo consumes
 the pooled result. The only ELF artifact used is the pretrained slide-encoder checkpoint.
