@@ -46,10 +46,16 @@ class Dataset:
     block_names: list[str]
     cohort: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=str))
     feature_names: list[str] = field(default_factory=list)
+    subtype: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=str))
+    tmb_estimator: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=str))
 
     def __post_init__(self) -> None:
         if len(self.cohort) != len(self.patient_ids):
             self.cohort = np.full(len(self.patient_ids), "UNKNOWN")
+        if len(self.subtype) != len(self.patient_ids):
+            self.subtype = np.full(len(self.patient_ids), "UNKNOWN")
+        if len(self.tmb_estimator) != len(self.patient_ids):
+            self.tmb_estimator = np.full(len(self.patient_ids), "UNKNOWN")
         if len(self.feature_names) != self.X.shape[1]:
             names: list[str] = []
             for bname, sl in zip(self.block_names, self.blocks, strict=True):
@@ -159,6 +165,16 @@ def load(
         if "cohort" in merged.columns
         else np.full(merged.height, "UNKNOWN")
     )
+    subtype = (
+        merged["subtype"].cast(pl.Utf8).to_numpy().astype(str)
+        if "subtype" in merged.columns
+        else np.full(merged.height, "UNKNOWN")
+    )
+    estimator = (
+        merged["tmb_estimator"].cast(pl.Utf8).to_numpy().astype(str)
+        if "tmb_estimator" in merged.columns
+        else np.full(merged.height, "UNKNOWN")
+    )
     return Dataset(
         patient_ids=merged["patient_id"].cast(pl.Utf8).to_numpy().astype(str),
         X=x,
@@ -169,4 +185,6 @@ def load(
         block_names=names,
         cohort=cohort,
         feature_names=all_cols,
+        subtype=subtype,
+        tmb_estimator=estimator,
     )
