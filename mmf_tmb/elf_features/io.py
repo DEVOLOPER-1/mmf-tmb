@@ -24,20 +24,32 @@ def write_patch_h5(path: str | Path, features: np.ndarray, coords: np.ndarray | 
     return path
 
 
-def read_elf_features_dim(path: str | Path) -> np.ndarray:
-    """Read ELF slide output 'features_dim' [1, C] -> flat [C] float32 (native slide width)."""
+def read_elf_dataset(path: str | Path, dataset: str = "features_dim") -> np.ndarray:
+    """Read one ELF slide-output dataset ([1, C]) -> flat [C] float32.
+
+    ELF's pooling script writes three datasets per slide: 'features_dim' [1, C] (native width),
+    'features' [1, 768] (the same attention pooled in the interpolated 768-d space) and
+    'attention_weights'.
+    """
     with h5py.File(str(path), "r") as f:
-        if "features_dim" not in f:
-            raise KeyError(f"{path}: no 'features_dim' (is this an ELF slide output?)")
-        v = f["features_dim"][:]
+        if dataset not in f:
+            raise KeyError(f"{path}: no '{dataset}' (is this an ELF slide output?)")
+        v = f[dataset][:]
     return np.asarray(v, dtype=np.float32).reshape(-1)
 
 
-def elf_dir_to_npy(elf_dir: str | Path, fm_key: str, out_dir: str | Path, expected_dim: int) -> int:
+def read_elf_features_dim(path: str | Path) -> np.ndarray:
+    """Read ELF slide output 'features_dim' [1, C] -> flat [C] float32 (native slide width)."""
+    return read_elf_dataset(path, "features_dim")
+
+
+def elf_dir_to_npy(elf_dir: str | Path, fm_key: str, out_dir: str | Path, expected_dim: int,
+                   *, dataset: str = "features_dim") -> int:
     """Convert every ELF slide h5 in elf_dir to out_dir/<fm_key>/<slide_key>.npy.
 
     The input h5 are named <slide_key>.h5 (we name them that at extraction), so the slide key is
     preserved. fm_key is OUR key (conch, not conch_v1_5). Fails on a width mismatch.
+    `dataset` selects the h5 dataset: 'features_dim' (native width) or 'features' (768-d).
     """
     elf_dir, out_dir = Path(elf_dir), Path(out_dir) / fm_key
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -46,11 +58,11 @@ def elf_dir_to_npy(elf_dir: str | Path, fm_key: str, out_dir: str | Path, expect
         dest = out_dir / f"{h5.stem}.npy"
         if dest.exists():
             continue
-        v = read_elf_features_dim(h5)
+        v = read_elf_dataset(h5, dataset)
         if v.size != expected_dim:
             raise ValueError(f"{h5}: expected {expected_dim} values, got {v.size}")
         if not np.isfinite(v).all():
-            raise ValueError(f"{h5}: non-finite features_dim")
+            raise ValueError(f"{h5}: non-finite {dataset}")
         np.save(dest, v)
         n += 1
     return n
