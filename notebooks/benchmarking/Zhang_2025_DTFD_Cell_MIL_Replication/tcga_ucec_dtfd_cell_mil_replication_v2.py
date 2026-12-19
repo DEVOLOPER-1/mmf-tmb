@@ -1010,7 +1010,7 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
             "    if _sf:\n"
             "        import polars as _pl\n"
             "        _sp = _pl.read_csv(_sf)\n"
-            "        _fmap = dict(zip(_sp['PATIENT'].to_list(), _sp['FOLD'].to_list()))\n"
+            "        _fmap = dict(zip(_sp['patient_id'].to_list(), _sp['fold'].to_list()))\n"
             "        _assign = [_fmap.get(p.split('/')[-1], -1) for p in X]\n"
             "        _folds = [([i for i, a in enumerate(_assign) if a >= 0 and a != k],\n"
             "                   [i for i, a in enumerate(_assign) if a == k]) for k in range(K)]\n"
@@ -1037,6 +1037,26 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
         mtxt = mtxt.replace("if tauc > best_auc:", "if auc_val > best_auc:  ## TRACKD VAL SELECT PATCH ##")
         m.write_text(mtxt)
         print("patched: main1.py (Track D val selection)", flush=True)
+
+    # Fold resume: the notebook prints how many folds already have a probas file, but main1.py
+    # retrained every fold from scratch on each restart. Skip a fold whose probas file exists.
+    mtxt = m.read_text(errors="ignore")
+    if "## TRACKD FOLD RESUME PATCH ##" not in mtxt:
+        _anchor = "    for k in range(params.K):  # range(params.K)\n        print(k)\n"
+        assert mtxt.count(_anchor) == 1, "main1.py fold loop anchor not found"
+        mtxt = mtxt.replace(
+            _anchor,
+            _anchor
+            + "        ## TRACKD FOLD RESUME PATCH ##\n"
+            + "        _mpk = os.path.join(params.model_results, f'zryhFold_{k}_Test.probas.xlsx')\n"
+            + "        if not os.path.exists(_mpk):\n"
+            + "            _mpk = os.path.join(params.model_results, f'zryhFold_{k}_Test.probas.csv')\n"
+            + "        if os.path.exists(_mpk):\n"
+            + "            print(f'[resume] fold {k} already has probas, skipped')\n"
+            + "            continue\n",
+        )
+        m.write_text(mtxt)
+        print("patched: main1.py (fold resume)", flush=True)
 
 
 @app.function
@@ -2060,56 +2080,80 @@ def _(
                 if not _slide_done_locally(_rec["barcode"]):
                     _failed.append(_rec["barcode"])
 
-        # ---- 3. Aggregate all slides -> cell_features.csv (ID + 20 columns) ----
-        rows = []
-        for _barcode, _job in tqdm(jobs.items(), desc="Aggregating cell features", unit="slide"):
-            _pid = _job["PATIENT_ID"]
+        # ---- 3. Aggregate -> cell_features.csv (ID + 20 columns), ONE ROW PER PATIENT ----
+        # The DTFD bag for a patient covers every tile of its patient folder (all slides) and
+        # main1.py looks the patient up by ID, so a multi-slide patient's 20-d vector must come
+        # from ALL of the patient's slides -- a per-slide row would make main1.py take an
+        # arbitrary slide (peoples.index(id) returns the first match). Single-slide patients
+        # keep their slide vector; multi-slide patients pool every slide's nuclei through the
+        # same aggregator (concatenated JSON lists, extracted in node-local /tmp).
+        import os as _osB
+
+        def _slide_cell_vec(_barcode: str):
+            """The 20-d cell vector for one slide: local/remote cell_vec.json or its JSON set."""
             slide_out_dir = hover_out / _barcode
             slide_json_dir = slide_out_dir / "json"
             local_vec_json = slide_out_dir / "cell_vec.json"
             remote_slide_dir = remote_hovernet_path / _barcode
-
-            _vec = None
             if local_vec_json.is_file():
-                _vec = _json.loads(local_vec_json.read_text())["features"]
-            elif slide_json_dir.is_dir() and any(slide_json_dir.glob("*.json")):
-                _vec = [
-                    float(v)
-                    for v in aggregate_hovernet_json_to_cell_features(
-                        sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types
-                    )
-                ]
-            elif remote_exists(fs, remote_slide_dir / "cell_vec.json"):
+                return _json.loads(local_vec_json.read_text())["features"]
+            if slide_json_dir.is_dir() and any(slide_json_dir.glob("*.json")):
+                return [float(v) for v in aggregate_hovernet_json_to_cell_features(
+                    sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types)]
+            if remote_exists(fs, remote_slide_dir / "cell_vec.json"):
                 slide_out_dir.mkdir(parents=True, exist_ok=True)
                 download_from_storage(fs, remote_slide_dir / "cell_vec.json", local_vec_json)
-                _vec = _json.loads(local_vec_json.read_text())["features"]
-            elif remote_exists(fs, remote_slide_dir / "json.tar.gz"):
+                return _json.loads(local_vec_json.read_text())["features"]
+            if remote_exists(fs, remote_slide_dir / "json.tar.gz"):
                 slide_json_dir.mkdir(parents=True, exist_ok=True)
                 _tmp_tar = slide_out_dir / "json.tar.gz"
                 download_from_storage(fs, remote_slide_dir / "json.tar.gz", _tmp_tar)
                 with _tarfile.open(_tmp_tar, "r:gz") as _tf:
                     _tf.extractall(slide_json_dir)
                 _tmp_tar.unlink(missing_ok=True)
-                _vec = [
-                    float(v)
-                    for v in aggregate_hovernet_json_to_cell_features(
-                        sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types
-                    )
-                ]
-            elif remote_exists(fs, remote_slide_dir / ".done") and hasattr(fs, "srv"):
+                return [float(v) for v in aggregate_hovernet_json_to_cell_features(
+                    sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types)]
+            if remote_exists(fs, remote_slide_dir / ".done") and hasattr(fs, "srv"):
                 # Backward-compatibility fallback for any slides uploaded as loose JSON files
                 slide_json_dir.mkdir(parents=True, exist_ok=True)
                 for _jf in list_drive_children(fs, gdrive_resolve_id(fs, remote_slide_dir, is_dir=True)).keys():
                     if _jf.endswith(".json") and _jf != "cell_vec.json":
                         download_from_storage(fs, remote_slide_dir / _jf, slide_json_dir / _jf)
                 if any(slide_json_dir.glob("*.json")):
-                    _vec = [
-                        float(v)
-                        for v in aggregate_hovernet_json_to_cell_features(
-                            sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types
-                        )
-                    ]
+                    return [float(v) for v in aggregate_hovernet_json_to_cell_features(
+                        sorted(slide_json_dir.glob("*.json")), n_types=CFG.hovernet_nr_types)]
+            return None
 
+        def _pooled_cell_vec(_pid: str, _barcodes: list):
+            """Pool the nuclei of every slide of a multi-slide patient into one 20-d vector."""
+            _tmp_root = Path(_osB.environ.get("UTERUS_TMP_DIR", "/tmp")) / f"dtfd_json_{_pid}"
+            _shutil.rmtree(_tmp_root, ignore_errors=True)
+            _tmp_root.mkdir(parents=True, exist_ok=True)
+            try:
+                _all_json = []
+                for _bc in _barcodes:
+                    _jdir = _tmp_root / _bc
+                    _jdir.mkdir(parents=True, exist_ok=True)
+                    _tar_file = _tmp_root / f"{_bc}.json.tar.gz"
+                    download_from_storage(fs, remote_hovernet_path / _bc / "json.tar.gz", _tar_file)
+                    with _tarfile.open(_tar_file, "r:gz") as _tf:
+                        _tf.extractall(_jdir)
+                    _tar_file.unlink(missing_ok=True)
+                    _all_json.extend(sorted(_jdir.glob("*.json")))
+                if not _all_json:
+                    return None
+                return [float(v) for v in aggregate_hovernet_json_to_cell_features(
+                    _all_json, n_types=CFG.hovernet_nr_types)]
+            finally:
+                _shutil.rmtree(_tmp_root, ignore_errors=True)
+
+        _by_pid = {}
+        for _barcode, _job in jobs.items():
+            _by_pid.setdefault(_job["PATIENT_ID"], []).append(_barcode)
+
+        rows = []
+        for _pid, _barcodes in tqdm(_by_pid.items(), desc="Aggregating cell features", unit="patient"):
+            _vec = _slide_cell_vec(_barcodes[0]) if len(_barcodes) == 1 else _pooled_cell_vec(_pid, _barcodes)
             if _vec is not None:
                 rows.append([_pid] + [float(v) for v in _vec])
 
@@ -2178,6 +2222,21 @@ def _(CFG, DO, WORK, dtfd_dir, jobs, label_csv, tiles_root):
             _known[[0, 1]].to_csv(_path, header=False, index=False)
     print(f"Track D override: folds rewritten, {_dropped} patient/slide rows dropped "
           f"(validation, external, or not in the split file)", flush=True)
+
+    # The paper's splitter downsamples the TEST fold to its minority class too. The unified
+    # protocol (docs/EVALUATION_PROTOCOL.md section 5.1) removes that: score every patient of
+    # the held-out fold. Rebuild test_k from all tiles of the fold-k patients.
+    _lab_all = pd.read_csv(label_csv)
+    _lab_of = dict(zip(_lab_all["long_id"].astype(str), _lab_all["label"].astype(int)))
+    for _k in range(CFG.K):
+        _rows = []
+        for _pid, _lab_bin in _lab_of.items():
+            if _fold_of.get(_pid) != _k:
+                continue
+            _rows.extend((str(_p), _lab_bin) for _p in sorted((tiles_root / _pid).glob("*.jpg")))
+        pd.DataFrame(_rows, columns=["img", "label"]).to_csv(
+            data_dir / f"test_{_k}.csv", header=False, index=False)
+        print(f"test fold {_k} restored to all fold patients: {len(_rows)} tiles", flush=True)
 
     fold_files = sorted(data_dir.glob("train_*.csv"))
     assert len(fold_files) == CFG.K, f"expected {CFG.K} fold csvs, got {fold_files}"
