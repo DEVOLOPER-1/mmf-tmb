@@ -131,7 +131,15 @@ def _auprc(y_bin: np.ndarray, score: np.ndarray) -> float:
     return float(((recall - prev_recall) * precision).sum())
 
 
-def classification_metrics(y_true, y_score, threshold: float = TMB_CUTOFF) -> dict[str, float]:
+def classification_metrics(y_true, y_score, threshold: float = TMB_CUTOFF,
+                           *, probability: bool | None = None) -> dict[str, float]:
+    """AUROC/AUPRC and thresholded metrics at the clinical TMB cutoff (10 mut/Mb).
+
+    `y_true` is TMB in mut/Mb (binarised at `threshold`). `y_score` is either a regression
+    prediction in mut/Mb (binarised at `threshold`) or a positive-class probability in [0, 1]
+    (binarised at 0.5). `probability=None` picks the probability rule automatically when every
+    score lies in [0, 1].
+    """
     y = np.asarray(y_true, dtype=float)
     s = np.asarray(y_score, dtype=float)
     ok = np.isfinite(y) & np.isfinite(s)
@@ -139,7 +147,9 @@ def classification_metrics(y_true, y_score, threshold: float = TMB_CUTOFF) -> di
     if y.size < 3:
         return {}
     y_bin = (y >= threshold).astype(int)
-    pred = (s >= threshold).astype(int)
+    if probability is None:
+        probability = bool(s.size and np.all(s >= 0.0) and np.all(s <= 1.0))
+    pred = (s >= (0.5 if probability else threshold)).astype(int)
     tp = int(((pred == 1) & (y_bin == 1)).sum())
     tn = int(((pred == 0) & (y_bin == 0)).sum())
     fp = int(((pred == 1) & (y_bin == 0)).sum())
