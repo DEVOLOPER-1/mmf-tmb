@@ -119,6 +119,39 @@ def test_objective_isolation():
     assert set(original.cohort[original.role == "external_test"]) == {"CPTAC-UCEC"}
 
 
+def test_organ_centered_fitness_excludes_train_only_cohorts():
+    from mmf_tmb.proposed.fitness import InnerFold
+
+    cohorts = np.array(
+        ["TCGA-UCEC"] * 3 + ["TCGA-CESC"] * 3 + ["TCGA-OV"] * 3 + ["TCGA-UCS"] * 3
+    )
+    truth = np.arange(len(cohorts), dtype=float)
+    fold = InnerFold(
+        x_train=np.zeros((4, 1)),
+        y_train=np.zeros(4),
+        x_valid=np.zeros((len(cohorts), 1)),
+        y_valid=truth,
+        cohort_train=np.array(["TCGA-UCEC", "TCGA-CESC", "TCGA-OV", "TCGA-UCS"]),
+        cohort_valid=cohorts,
+        x_es=np.zeros((4, 1)),
+        y_es=np.zeros(4),
+        cohort_es=np.array(["TCGA-UCEC", "TCGA-CESC", "TCGA-OV", "TCGA-UCS"]),
+    )
+    cv = InnerCV([fold], 0.0, 1, 0, search_objective="organ_centered")
+    pred = truth + np.array([10.0] * 3 + [20.0] * 3 + [1e6] * 3 + [-1e6] * 3)
+
+    expected_mae = np.mean([10.0, 20.0])
+    expected_rho = np.mean(
+        [
+            np.corrcoef(np.argsort(np.argsort(pred[:3])), np.argsort(np.argsort(truth[:3])))[0, 1],
+            np.corrcoef(np.argsort(np.argsort(pred[3:6])), np.argsort(np.argsort(truth[3:6])))[0, 1],
+        ]
+    )
+    assert cv._score_preds([pred], np.ones(1)) == pytest.approx(
+        expected_mae - 0.3 * expected_rho
+    )
+
+
 def test_repeats_sources(monkeypatch):
     data = make_dataset()
     cfg = _small_config(repeats=3)
@@ -154,6 +187,9 @@ def test_transform_log1p_and_loss():
     assert to_transformed(np.array([0.0]))[0] == 0.0
     assert np.allclose(from_transformed(to_transformed(values)), values)
     assert from_transformed(np.array([-3.0]))[0] == 0.0
+    legacy = to_transformed(values, transform="log10_eps")
+    assert legacy[0] == pytest.approx(-3.0)
+    assert np.allclose(from_transformed(legacy, transform="log10_eps"), values)
 
     import torch
 
@@ -164,6 +200,40 @@ def test_transform_log1p_and_loss():
         expected = torch.nn.HuberLoss(delta=delta, reduction="none")(pred, target)
         assert torch.allclose(manual, expected)
     assert torch.allclose(_manual_loss(pred, target, "mse", 1.0), pred.square())
+
+
+@pytest.mark.parametrize("target_transform", ["log1p", "log10_eps"])
+def test_pipeline_target_transform_controls_fit_and_prediction(monkeypatch, target_transform):
+    from mmf_tmb.proposed import pipeline
+
+    data = make_dataset(seed=12)
+    train = data.rows(role="development")
+    valid = data.rows(role="validation")
+    expected_target = to_transformed(data.tmb[train], transform=target_transform)
+    expected_valid = to_transformed(data.tmb[valid], transform=target_transform)
+    target_raw = float(np.max(data.tmb[train]) / 2.0)
+    predicted_y = float(to_transformed(np.array([target_raw]), transform=target_transform)[0])
+    seen = {}
+
+    def fake_fit(x_train, y_train, x_predict, cfg, *, val=None, **kwargs):
+        seen["y_train"] = np.asarray(y_train).copy()
+        seen["y_valid"] = val[1].copy()
+        return [np.full(len(x), predicted_y) for x in x_predict]
+
+    monkeypatch.setattr(pipeline, "fit_predict", fake_fit)
+    monkeypatch.setattr(
+        pipeline, "_training_oof_scores", lambda *args: np.asarray(data.tmb[train])
+    )
+    cfg = _small_config(target_transform=target_transform, search_objective="pooled_stratified")
+    preds, report, _ = fit_and_predict(
+        ARMS["vanilla"], data, train, {"validation": valid}, cfg, 31,
+        use_validation_role=True,
+    )
+
+    assert np.allclose(seen["y_train"], expected_target)
+    assert np.allclose(seen["y_valid"], expected_valid)
+    assert np.allclose(preds["validation"], target_raw)
+    assert report.target_transform == target_transform
 
 
 def test_threshold_calibration(monkeypatch):

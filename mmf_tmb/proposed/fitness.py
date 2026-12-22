@@ -22,6 +22,7 @@ from mmf_tmb.proposed.head import (
 from mmf_tmb.proposed.normalize import BlockNormalizer
 
 SMALL_BLOCK_EXEMPT_WIDTH = 32  # HoVer-Net (20-d) is never truncated by proportional pre-filtering
+ORGAN_CENTERED_EVAL_COHORTS = frozenset({"TCGA-UCEC", "TCGA-CESC"})
 
 
 def spearman(a: np.ndarray, b: np.ndarray) -> float:
@@ -345,6 +346,8 @@ class InnerCV:
                 rhos.append(spearman(pred, truth))
             elif self.search_objective == "organ_centered":
                 for cohort_name in np.unique(f.cohort_valid):
+                    if cohort_name not in ORGAN_CENTERED_EVAL_COHORTS:
+                        continue
                     idx = f.cohort_valid == cohort_name
                     truth, cohort_pred = f.y_valid[idx], pred[idx]
                     if len(truth) < 2 or np.ptp(truth) == 0:
@@ -393,6 +396,8 @@ class InnerCV:
                     rhos.append(spearman(pred[valid], f.y_valid[valid]))
             elif self.search_objective == "organ_centered":
                 for c in np.unique(f.cohort_valid):
+                    if c not in ORGAN_CENTERED_EVAL_COHORTS:
+                        continue
                     idx = f.cohort_valid == c
                     if idx.sum() >= 2 and np.ptp(f.y_valid[idx]) > 0:
                         maes.append(float(np.mean(np.abs(pred[idx] - f.y_valid[idx]))))
