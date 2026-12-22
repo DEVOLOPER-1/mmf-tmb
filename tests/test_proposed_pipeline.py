@@ -134,6 +134,16 @@ def test_encode_decode_round_trip_with_hovernet():
     assert p5.shape == (PHI_DIM_HOVER,)
     d5 = decode(p5, has_hovernet=True)
     assert d5.alpha_hover == pytest.approx(1.0, rel=1e-5)
+    assert p5 == pytest.approx([0.5, 0.2308, 0.3908, 0.7143, 0.5], abs=5e-4)
+
+    lo = decode(np.zeros(PHI_DIM_HOVER), has_hovernet=True)
+    hi = decode(np.ones(PHI_DIM_HOVER), has_hovernet=True)
+    assert (lo.dropout, lo.lr, lo.weight_decay, lo.alpha_hover) == pytest.approx(
+        (0.05, 10**-4.5, 1e-7, 0.1)
+    )
+    assert (hi.dropout, hi.lr, hi.weight_decay, hi.alpha_hover) == pytest.approx(
+        (0.70, 1e-2, 1.0, 10.0)
+    )
 
 
 def test_fit_predict_batched_recovers_linear_signal():

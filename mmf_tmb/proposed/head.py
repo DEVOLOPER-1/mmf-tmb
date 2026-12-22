@@ -6,7 +6,7 @@ loading CUDA.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -24,6 +24,7 @@ class HeadConfig:
 
 
 DEFAULT_HEAD = HeadConfig()
+DEFAULT_L2SP_LAMBDA = 1e-2
 _HIDDEN_CHOICES = (16, 32, 64, 128, 256)
 
 PHI_DIM = 4
@@ -78,6 +79,13 @@ def encode(cfg: HeadConfig, has_hovernet: bool = False) -> np.ndarray:
         p4 = float(np.clip((np.log10(max(cfg.alpha_hover, 1e-300)) + 1.0) / 2.0, 0.0, 1.0))
         return np.array([p0, p1, p2, p3, p4], dtype=float)
     return np.array([p0, p1, p2, p3], dtype=float)
+
+
+def transfer_stage2_config(
+    cfg: HeadConfig, *, l2sp_lambda: float = DEFAULT_L2SP_LAMBDA
+) -> HeadConfig:
+    """Return the head configuration actually applied during L2-SP fine-tuning."""
+    return replace(cfg, lr=cfg.lr * 0.5, l2sp_lambda=l2sp_lambda)
 
 
 def _device():
@@ -457,7 +465,7 @@ def fit_predict_transfer(
     *,
     val: tuple[np.ndarray, np.ndarray] | None = None,
     target_cohort: str = "TCGA-UCEC",
-    l2sp_lambda: float = 1e-2,
+    l2sp_lambda: float = DEFAULT_L2SP_LAMBDA,
     max_epochs: int = 400,
     patience: int = 40,
     eval_every: int = 5,
@@ -502,16 +510,7 @@ def fit_predict_transfer(
     else:
         xt2, yt2 = xt, yt.astype(np.float32)
 
-    stage2_cfg = HeadConfig(
-        hidden=cfg.hidden,
-        dropout=cfg.dropout,
-        lr=cfg.lr * 0.5,
-        weight_decay=cfg.weight_decay,
-        alpha_hover=cfg.alpha_hover,
-        l2sp_lambda=l2sp_lambda,
-        loss=cfg.loss,
-        huber_delta=cfg.huber_delta,
-    )
+    stage2_cfg = transfer_stage2_config(cfg, l2sp_lambda=l2sp_lambda)
     return fit_predict(
         xt2,
         yt2,

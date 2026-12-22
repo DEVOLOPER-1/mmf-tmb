@@ -16,6 +16,7 @@ from mmf_tmb.proposed.head import (
     _manual_loss,
     decode,
     encode,
+    transfer_stage2_config,
 )
 from mmf_tmb.proposed.pipeline import (
     ARMS,
@@ -199,6 +200,28 @@ def test_threshold_calibration(monkeypatch):
     repeated = run_arm(ARMS["vanilla"], data, _small_config())
     external = repeated.preds.filter(pl.col("source") == "external_test")
     assert external["threshold_youden"][0] == np.median(values[:5])
+
+
+def test_transfer_report_records_applied_stage2_config(monkeypatch):
+    from mmf_tmb.proposed import pipeline
+
+    data = make_dataset()
+    train = data.rows(role="development")
+    applied_cfgs = []
+    monkeypatch.setattr(pipeline, "_training_oof_scores", lambda *args: data.tmb[train])
+
+    def fake_transfer(x_train, y_train, cohort_train, x_predict, cfg, **kwargs):
+        applied_cfgs.append(cfg)
+        return [np.zeros(len(x)) for x in x_predict]
+
+    monkeypatch.setattr(pipeline, "fit_predict_transfer", fake_transfer)
+    _, report, _ = fit_and_predict(
+        ARMS["transfer_l2sp"], data, train, {"test": train[:3]}, _small_config(), 11
+    )
+    assert applied_cfgs == [DEFAULT_HEAD]
+    assert report.head == transfer_stage2_config(DEFAULT_HEAD)
+    assert report.head.lr == pytest.approx(DEFAULT_HEAD.lr * 0.5)
+    assert report.head.l2sp_lambda == pytest.approx(1e-2)
 
 
 def test_hovernet_mask_exempt():

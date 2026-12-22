@@ -35,6 +35,7 @@ from mmf_tmb.proposed.head import (
     fit_predict,
     fit_predict_transfer,
     phi_dim,
+    transfer_stage2_config,
 )
 from mmf_tmb.proposed.normalize import BlockNormalizer
 
@@ -470,8 +471,9 @@ def fit_and_predict(
         if has_hovernet_selected else 0
     )
     n_selected_fm = len(chosen) - n_selected_hovernet
+    report_head = transfer_stage2_config(head) if arm.transfer else head
     report = FitReport(
-        len(chosen), head, evals, history, chosen, time.time() - t0,
+        len(chosen), report_head, evals, history, chosen, time.time() - t0,
         n_selected_fm, n_selected_hovernet, len(chosen), max_cap,
         cfg.target_transform, threshold_youden, threshold_maxf1,
     )
