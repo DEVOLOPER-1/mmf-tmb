@@ -332,6 +332,44 @@ def test_hovernet_mask_exempt():
     assert report.n_selected_total == report.n_selected_fm + 20
 
 
+@pytest.mark.parametrize(("arm_name", "expected_prefilter"), [("filter", True), ("fs_bgwo2", False)])
+def test_only_filter_arm_prefilters_features(monkeypatch, arm_name, expected_prefilter):
+    from mmf_tmb.proposed import pipeline
+
+    data = make_dataset(widths={"embedding": 24})
+    train = data.rows(role="development")
+    seen = {}
+
+    def fake_prefilter(x, y, blocks, k, *, cohort=None):
+        seen["prefilter_called"] = True
+        return np.arange(min(k, x.shape[1]))
+
+    def fake_search(arm, x_full, dataset, y_log, tmb_high, cohort, cols, cfg, seed):
+        seen["search_dim"] = len(cols)
+        if arm.mask_search is None and arm.head_search is None:
+            return np.ones(len(cols), dtype=bool), DEFAULT_HEAD, 0, []
+        return np.ones(len(cols), dtype=bool), DEFAULT_HEAD, cfg.budget, []
+
+    def fake_fit(x_train, y_train, x_predict, cfg, *, val=None, **kwargs):
+        return [np.zeros(len(x)) for x in x_predict]
+
+    monkeypatch.setattr(pipeline, "prefilter", fake_prefilter)
+    monkeypatch.setattr(pipeline, "_search", fake_search)
+    monkeypatch.setattr(pipeline, "fit_predict", fake_fit)
+    monkeypatch.setattr(
+        pipeline, "_training_oof_scores", lambda *args: np.asarray(data.tmb[train])
+    )
+    cfg = _small_config(prefilter_k=6)
+    _, report, _ = fit_and_predict(
+        ARMS[arm_name], data, train, {"test": train[:2]}, cfg, 17
+    )
+
+    assert ARMS[arm_name].prefilter is expected_prefilter
+    assert seen.get("prefilter_called", False) is expected_prefilter
+    assert seen["search_dim"] == (6 if expected_prefilter else data.X.shape[1])
+    assert len(report.selected) == (6 if expected_prefilter else data.X.shape[1])
+
+
 def test_phi_bounds_widened():
     default_u = encode(DEFAULT_HEAD, has_hovernet=True)
     assert default_u == pytest.approx((0.5, 0.2308, 0.3908, 0.7143, 0.5), abs=5e-4)

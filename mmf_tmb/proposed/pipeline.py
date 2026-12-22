@@ -43,7 +43,7 @@ from mmf_tmb.proposed.normalize import BlockNormalizer
 @dataclass(frozen=True)
 class Arm:
     name: str
-    prefilter: bool = True  # restrict to the top-k columns first
+    prefilter: bool = False  # restrict to the top-k columns first
     mask_search: str | None = None  # registry name of a binary optimiser, or "random"
     head_search: str | None = None  # registry name of a continuous optimiser, or "random"
     bilevel: bool = False  # mask_search and PSO alternating
@@ -53,7 +53,7 @@ class Arm:
 
 ARMS: dict[str, Arm] = {
     "vanilla": Arm("vanilla", prefilter=False),
-    "filter": Arm("filter"),
+    "filter": Arm("filter", prefilter=True),
     "transfer_l2sp": Arm("transfer_l2sp", prefilter=False, transfer=True),
     # Literature-improved feature-selection variants (default benchmark suite)
     **{
