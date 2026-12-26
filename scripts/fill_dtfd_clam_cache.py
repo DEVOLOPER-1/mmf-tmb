@@ -74,6 +74,14 @@ def main() -> None:
     args = ap.parse_args()
 
     args.cache_dir.mkdir(parents=True, exist_ok=True)
+    # a truncated .pt (e.g. from a job killed mid-write) makes main1.load_data die with
+    # "PytorchStreamReader failed reading zip archive"; drop them so they go back into `todo`
+    import zipfile
+    for _p in sorted(args.cache_dir.glob("*.pt")):
+        if not zipfile.is_zipfile(_p):
+            print(f"[clam-cache] removing corrupt cache file {_p.name} "
+                  f"({_p.stat().st_size} bytes)", flush=True)
+            _p.unlink(missing_ok=True)
     todo = sorted(
         p.name for p in args.tiles_root.iterdir()
         if p.is_dir() and not (args.cache_dir / f"{p.name}.pt").is_file()
