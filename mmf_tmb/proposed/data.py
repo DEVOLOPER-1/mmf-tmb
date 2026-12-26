@@ -16,7 +16,7 @@ import polars as pl
 from mmf_tmb.evaluation import TMB_CUTOFF, load_splits
 from mmf_tmb.proposed.hovernet import HOVERNET_DIM, HOVERNET_FEATURES, load_hovernet_table
 
-EPS_LOG = 1e-3  # y = log10(TMB + eps); keeps POLE ultramutators from dominating the loss
+EPS_LOG = 1e-3
 # Native ELF slide-vector width per tile backbone (docs/ELF_MODEL_ACCESS.md), in ELF's own order.
 BACKBONES: dict[str, int] = {
     "uni": 1024,
@@ -27,12 +27,40 @@ BACKBONES: dict[str, int] = {
 }
 
 
-def to_log(tmb: np.ndarray) -> np.ndarray:
-    return np.log10(np.asarray(tmb, dtype=np.float64) + EPS_LOG)
+def to_transformed(
+    tmb: np.ndarray, *, transform: str = "log1p", max_cap: float | None = None
+) -> np.ndarray:
+    tmb = np.maximum(np.asarray(tmb, dtype=float), 0.0)
+    if transform == "log1p":
+        return np.log1p(tmb)
+    if transform == "log10_eps":
+        return np.log10(tmb + EPS_LOG)
+    raise ValueError(f"Unknown transform: {transform}")
 
 
-def from_log(y_log: np.ndarray) -> np.ndarray:
-    return np.maximum(0.0, 10.0 ** np.asarray(y_log, dtype=np.float64) - EPS_LOG)
+def from_transformed(
+    y: np.ndarray, *, transform: str = "log1p", max_cap: float | None = None
+) -> np.ndarray:
+    y = np.asarray(y, dtype=float)
+    if transform == "log1p":
+        clip_max = float(np.log1p(max_cap)) if max_cap is not None else None
+        y = np.clip(y, 0.0, clip_max) if clip_max is not None else np.clip(y, 0.0, None)
+        return np.expm1(y)
+    if transform == "log10_eps":
+        return np.maximum(0.0, 10.0**y - EPS_LOG)
+    raise ValueError(f"Unknown transform: {transform}")
+
+
+def to_log(tmb: np.ndarray, *, transform: str = "log1p", max_cap: float | None = None) -> np.ndarray:
+    """Compatibility alias for callers using the older helper name."""
+    return to_transformed(tmb, transform=transform, max_cap=max_cap)
+
+
+def from_log(
+    y_log: np.ndarray, *, transform: str = "log1p", max_cap: float | None = None
+) -> np.ndarray:
+    """Compatibility alias for callers using the older helper name."""
+    return from_transformed(y_log, transform=transform, max_cap=max_cap)
 
 
 @dataclass
@@ -46,10 +74,17 @@ class Dataset:
     block_names: list[str]
     cohort: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=str))
     feature_names: list[str] = field(default_factory=list)
+    subtype: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=str))
+    tmb_estimator: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=str))
+    target_transform: str = "log1p"
 
     def __post_init__(self) -> None:
         if len(self.cohort) != len(self.patient_ids):
             self.cohort = np.full(len(self.patient_ids), "UNKNOWN")
+        if len(self.subtype) != len(self.patient_ids):
+            self.subtype = np.full(len(self.patient_ids), "UNKNOWN")
+        if len(self.tmb_estimator) != len(self.patient_ids):
+            self.tmb_estimator = np.full(len(self.patient_ids), "UNKNOWN")
         if len(self.feature_names) != self.X.shape[1]:
             names: list[str] = []
             for bname, sl in zip(self.block_names, self.blocks, strict=True):
@@ -62,7 +97,7 @@ class Dataset:
 
     @property
     def y_log(self) -> np.ndarray:
-        return to_log(self.tmb)
+        return to_transformed(self.tmb, transform=self.target_transform)
 
     @property
     def tmb_high(self) -> np.ndarray:
@@ -159,6 +194,16 @@ def load(
         if "cohort" in merged.columns
         else np.full(merged.height, "UNKNOWN")
     )
+    subtype = (
+        merged["subtype"].cast(pl.Utf8).to_numpy().astype(str)
+        if "subtype" in merged.columns
+        else np.full(merged.height, "UNKNOWN")
+    )
+    estimator = (
+        merged["tmb_estimator"].cast(pl.Utf8).to_numpy().astype(str)
+        if "tmb_estimator" in merged.columns
+        else np.full(merged.height, "UNKNOWN")
+    )
     return Dataset(
         patient_ids=merged["patient_id"].cast(pl.Utf8).to_numpy().astype(str),
         X=x,
@@ -169,4 +214,6 @@ def load(
         block_names=names,
         cohort=cohort,
         feature_names=all_cols,
+        subtype=subtype,
+        tmb_estimator=estimator,
     )

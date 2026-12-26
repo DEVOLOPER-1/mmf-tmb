@@ -5,6 +5,7 @@ Each file is a marimo app. Numbering is the order a run goes in.
 | File | Does | State |
 |---|---|---|
 | `01_wsi_tiling.py` | builds the job list from the manifests, downloads each slide, tiles and QC-filters it, writes `tiles.tar` plus `tile_index.parquet`, uploads, deletes the source | working, tested on one CPTAC series end to end |
+| `proposed_protocol_v1.py` | runs Protocol v1 outer-fold optimizer search, refits, isolated internal/external evaluation, and plain-table reporting from precomputed ELF/HoVer-Net features | offline/headless runner |
 | `02_features.py` | tile features for the MIL and tabular heads | not written |
 | `03_baselines.py` | the fixed regressor set on the assembled design matrix | not written |
 | `04_selection.py` | gene and pathology feature selection, the comparison the meeting settled on | not written |
@@ -14,6 +15,19 @@ Run them from the repo root so the relative config paths resolve:
 ```bash
 marimo edit notebooks/01_wsi_tiling.py
 ```
+
+Run the Protocol v1 experiment headlessly from precomputed local artifacts:
+
+```bash
+UTERUS_HEADLESS=1 python notebooks/proposed_protocol_v1.py \
+  --track D --source-root /path/to/uterus_tmb_data \
+  --elf-path /path/to/elf_embeddings \
+  --hovernet-features-path /path/to/hovernet.parquet \
+  --out-dir /scratch/protocol-v1/run
+```
+
+The same options are available to `marimo run notebooks/proposed_protocol_v1.py -- ...`.
+Without a HoVer-Net path the runner selects the ELF-only five-block mode.
 
 Notebooks that import `mmf_tmb` list it in their PEP 723 metadata as
 `mmf-tmb @ git+https://github.com/DEVOLOPER-1/mmf-tmb@<commit>`. The package is not on PyPI;

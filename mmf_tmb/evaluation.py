@@ -64,7 +64,9 @@ def fold_roles(splits: pl.DataFrame, fold: int) -> tuple[list[str], list[str]]:
 
 
 # --------------------------------------------------------------------------- metrics
-def regression_metrics(y_true, y_score) -> dict[str, float]:
+def regression_metrics(
+    y_true, y_score, y_true_transformed=None, y_score_transformed=None
+) -> dict[str, float]:
     y = np.asarray(y_true, dtype=float)
     s = np.asarray(y_score, dtype=float)
     ok = np.isfinite(y) & np.isfinite(s)
@@ -76,11 +78,76 @@ def regression_metrics(y_true, y_score) -> dict[str, float]:
         "spearman": float(_spearman(y, s)),
         "pearson": float(np.corrcoef(y, s)[0, 1]) if y.std() > 0 and s.std() > 0 else float("nan"),
         "mae": float(np.abs(y - s).mean()),
+        "mae_tmb": float(np.abs(y - s).mean()),
+        "rmse_tmb": float(np.sqrt(np.mean((y - s) ** 2))),
     }
     ss_res = float(((y - s) ** 2).sum())
     ss_tot = float(((y - y.mean()) ** 2).sum())
     out["r2"] = 1 - ss_res / ss_tot if ss_tot > 0 else float("nan")
+    out["r2_tmb"] = out["r2"]
+    if y_true_transformed is None or y_score_transformed is None:
+        yt, ys = np.log1p(np.maximum(y, 0.0)), np.log1p(np.maximum(s, 0.0))
+    else:
+        yt, ys = np.asarray(y_true_transformed, dtype=float), np.asarray(y_score_transformed, dtype=float)
+        valid = np.isfinite(yt) & np.isfinite(ys)
+        yt, ys = yt[valid], ys[valid]
+    if len(yt) >= 1:
+        ss_res_y = float(((yt - ys) ** 2).sum())
+        ss_tot_y = float(((yt - yt.mean()) ** 2).sum())
+        out["mae_y"] = float(np.abs(yt - ys).mean())
+        out["rmse_y"] = float(np.sqrt(np.mean((yt - ys) ** 2)))
+        out["r2_y"] = 1.0 - ss_res_y / ss_tot_y if ss_tot_y > 0 else float("nan")
     return out
+
+
+def _threshold_candidates(scores: np.ndarray) -> np.ndarray:
+    unique = np.unique(scores)
+    if len(unique) < 2:
+        return np.array([float(unique[0])]) if len(unique) else np.array([0.0])
+    return (unique[:-1] + unique[1:]) / 2.0
+
+
+def youden_threshold(y_true, scores) -> float:
+    """Choose the deterministic threshold maximising TPR-FPR."""
+    y = np.asarray(y_true, dtype=int)
+    s = np.asarray(scores, dtype=float)
+    ok = np.isfinite(y) & np.isfinite(s)
+    y, s = y[ok], s[ok]
+    if not len(s) or np.unique(y).size < 2:
+        return float(np.median(s)) if len(s) else 0.0
+    thresholds = _threshold_candidates(s)
+    valid = [t for t in thresholds if 0 < np.count_nonzero(s >= t) < len(s)]
+    if valid:
+        thresholds = np.asarray(valid)
+    else:
+        return float(np.nextafter(np.min(s), -np.inf))
+    positive = y == 1
+    tpr = np.array([(positive & (s >= t)).sum() / positive.sum() for t in thresholds])
+    fpr = np.array([((~positive) & (s >= t)).sum() / (~positive).sum() for t in thresholds])
+    return float(thresholds[int(np.argmax(tpr - fpr))])
+
+
+def maxf1_threshold(y_true, scores) -> float:
+    """Choose the deterministic threshold maximising F1."""
+    y = np.asarray(y_true, dtype=int)
+    s = np.asarray(scores, dtype=float)
+    ok = np.isfinite(y) & np.isfinite(s)
+    y, s = y[ok], s[ok]
+    if not len(s) or np.unique(y).size < 2:
+        return float(np.median(s)) if len(s) else 0.0
+    thresholds = _threshold_candidates(s)
+    valid = [t for t in thresholds if 0 < np.count_nonzero(s >= t) < len(s)]
+    if valid:
+        thresholds = np.asarray(valid)
+    else:
+        return float(np.nextafter(np.min(s), -np.inf))
+    f1 = []
+    for t in thresholds:
+        pred = s >= t
+        tp = np.count_nonzero(pred & (y == 1))
+        denom = 2 * tp + np.count_nonzero(pred & (y == 0)) + np.count_nonzero(~pred & (y == 1))
+        f1.append(2 * tp / denom if denom else 0.0)
+    return float(thresholds[int(np.argmax(f1))])
 
 
 def _ranks(x: np.ndarray) -> np.ndarray:
@@ -132,7 +199,9 @@ def _auprc(y_bin: np.ndarray, score: np.ndarray) -> float:
 
 
 def classification_metrics(y_true, y_score, threshold: float = TMB_CUTOFF,
-                           *, probability: bool | None = None) -> dict[str, float]:
+                           *, probability: bool | None = None,
+                           threshold_youden: float | None = None,
+                           threshold_maxf1: float | None = None) -> dict[str, float]:
     """AUROC/AUPRC and thresholded metrics at the clinical TMB cutoff (10 mut/Mb).
 
     `y_true` is TMB in mut/Mb (binarised at `threshold`). `y_score` is either a regression
@@ -157,8 +226,12 @@ def classification_metrics(y_true, y_score, threshold: float = TMB_CUTOFF,
     sens = tp / (tp + fn) if (tp + fn) else float("nan")
     spec = tn / (tn + fp) if (tn + fp) else float("nan")
     prec = tp / (tp + fp) if (tp + fp) else float("nan")
-    f1 = 2 * prec * sens / (prec + sens) if prec and sens and math.isfinite(prec) and math.isfinite(sens) and (prec + sens) else float("nan")
-    return {
+    f1 = (
+        2 * prec * sens / (prec + sens)
+        if math.isfinite(prec) and math.isfinite(sens) and prec + sens > 0
+        else float("nan")
+    )
+    out = {
         "n": int(y.size),
         "positives": int(y_bin.sum()),
         "auroc": _auroc(y_bin, s),
@@ -167,12 +240,46 @@ def classification_metrics(y_true, y_score, threshold: float = TMB_CUTOFF,
         "specificity": float(spec),
         "f1": float(f1),
         "balanced_accuracy": float((sens + spec) / 2) if math.isfinite(sens) and math.isfinite(spec) else float("nan"),
+        "sensitivity_raw10": float(sens),
+        "specificity_raw10": float(spec),
+        "f1_raw10": float(f1),
+        "ppv_raw10": float(prec),
+        "npv_raw10": float(tn / (tn + fn)) if tn + fn else float("nan"),
+        "threshold_raw10": float(threshold),
     }
+    for suffix, cut in (
+        ("youden", threshold_youden if threshold_youden is not None else youden_threshold(y_bin, s)),
+        ("maxf1", threshold_maxf1 if threshold_maxf1 is not None else maxf1_threshold(y_bin, s)),
+    ):
+        pred_cut = (s >= (0.5 if probability else cut)).astype(int)
+        tp_cut = int(((pred_cut == 1) & (y_bin == 1)).sum())
+        tn_cut = int(((pred_cut == 0) & (y_bin == 0)).sum())
+        fp_cut = int(((pred_cut == 1) & (y_bin == 0)).sum())
+        fn_cut = int(((pred_cut == 0) & (y_bin == 1)).sum())
+        se = tp_cut / (tp_cut + fn_cut) if tp_cut + fn_cut else float("nan")
+        sp = tn_cut / (tn_cut + fp_cut) if tn_cut + fp_cut else float("nan")
+        ppv = tp_cut / (tp_cut + fp_cut) if tp_cut + fp_cut else float("nan")
+        npv = tn_cut / (tn_cut + fn_cut) if tn_cut + fn_cut else float("nan")
+        f1_cut = (
+            2 * ppv * se / (ppv + se)
+            if math.isfinite(ppv) and math.isfinite(se) and ppv + se > 0
+            else float("nan")
+        )
+        out.update({
+            f"sensitivity_{suffix}": float(se),
+            f"specificity_{suffix}": float(sp),
+            f"f1_{suffix}": float(f1_cut),
+            f"ppv_{suffix}": float(ppv),
+            f"npv_{suffix}": float(npv),
+            f"threshold_{suffix}": float(cut),
+        })
+    return out
 
 
 # --------------------------------------------------------------------------- bootstrap
 def bootstrap_ci(y_true, y_score, n_boot: int = 1000, seed: int = 0,
-                 threshold: float = TMB_CUTOFF, alpha: float = 0.05) -> dict[str, tuple[float, float]]:
+                 threshold: float = TMB_CUTOFF, alpha: float = 0.05,
+                 probability: bool | None = None) -> dict[str, tuple[float, float]]:
     """Patient-level bootstrap CIs. Resamples patients, not slides or tiles."""
     y = np.asarray(y_true, dtype=float)
     s = np.asarray(y_score, dtype=float)
@@ -182,7 +289,9 @@ def bootstrap_ci(y_true, y_score, n_boot: int = 1000, seed: int = 0,
     for _ in range(n_boot):
         idx = rng.integers(0, n, n)
         for k, v in {**regression_metrics(y[idx], s[idx]),
-                     **classification_metrics(y[idx], s[idx], threshold)}.items():
+                     **classification_metrics(
+                         y[idx], s[idx], threshold, probability=probability
+                     )}.items():
             if k in ("n", "positives"):
                 continue
             if math.isfinite(v):

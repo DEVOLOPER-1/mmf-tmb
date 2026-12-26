@@ -79,6 +79,8 @@ def splits_frame(data):
 def test_arm_covers_every_patient_once_and_scores(arm):
     data = make_dataset()
     out = run_arm(ARMS[arm], data, CFG)
+    expected_evals = CFG.budget if ARMS[arm].mask_search or ARMS[arm].head_search else 0
+    assert {report.search_evals for report in out.reports.values()} == {expected_evals}
     assert out.preds["patient_id"].n_unique() == len(data.patient_ids)
     assert out.preds.height == len(data.patient_ids)
     assert np.isfinite(out.preds["y_score"].to_numpy()).all()
@@ -102,8 +104,8 @@ def test_log_transform_round_trip_and_decode_ranges():
     assert np.allclose(from_log(to_log(t)), t, atol=1e-9)
     lo, hi = decode(np.zeros(PHI_DIM)), decode(np.ones(PHI_DIM))
     assert lo.hidden == 16 and hi.hidden == 256
-    assert lo.lr == pytest.approx(1e-4) and hi.lr == pytest.approx(1e-2)
-    assert hi.dropout == pytest.approx(0.5)
+    assert lo.lr == pytest.approx(10 ** -4.5) and hi.lr == pytest.approx(1e-2)
+    assert lo.dropout == pytest.approx(0.05) and hi.dropout == pytest.approx(0.70)
 
 
 def test_stats_helpers():
@@ -132,6 +134,16 @@ def test_encode_decode_round_trip_with_hovernet():
     assert p5.shape == (PHI_DIM_HOVER,)
     d5 = decode(p5, has_hovernet=True)
     assert d5.alpha_hover == pytest.approx(1.0, rel=1e-5)
+    assert p5 == pytest.approx([0.5, 0.2308, 0.3908, 0.7143, 0.5], abs=5e-4)
+
+    lo = decode(np.zeros(PHI_DIM_HOVER), has_hovernet=True)
+    hi = decode(np.ones(PHI_DIM_HOVER), has_hovernet=True)
+    assert (lo.dropout, lo.lr, lo.weight_decay, lo.alpha_hover) == pytest.approx(
+        (0.05, 10**-4.5, 1e-7, 0.1)
+    )
+    assert (hi.dropout, hi.lr, hi.weight_decay, hi.alpha_hover) == pytest.approx(
+        (0.70, 1e-2, 1.0, 10.0)
+    )
 
 
 def test_fit_predict_batched_recovers_linear_signal():
@@ -250,6 +262,18 @@ def test_run_and_write_resume_cross_arm_and_explain(tmp_path):
     r3 = run_and_write(ARMS["fs_imowoa"], loaded, CFG, out_dir, splits_p, emb_p, n_boot=20)
     manifest_imowoa = json.loads((out_dir / "fs_imowoa" / "run_manifest.json").read_text(encoding="utf-8"))
     assert any(c["doi"] == "10.1038/s41598-024-75842-y" for c in manifest_imowoa["citations"])
+    assert manifest_imowoa["phi_bounds"]["hidden_choices"] == [16, 32, 64, 128, 256]
+    assert manifest_imowoa["phi_bounds"]["default_u0"][0] == pytest.approx(0.5)
+    assert manifest_imowoa["target_transform"] == CFG.target_transform
+    assert manifest_imowoa["max_cap"]["final"] == pytest.approx(
+        2 * loaded.tmb[loaded.rows(role="development")].max()
+    )
+    saved_report = json.loads((out_dir / "filter" / "fit_reports.json").read_text(encoding="utf-8"))
+    assert saved_report["final"]["n_selected_total"] == saved_report["final"]["n_selected"]
+    score_payload = json.loads((out_dir / "filter" / "scores.json").read_text(encoding="utf-8"))
+    assert "threshold_youden" in score_payload["external_test"]
+    assert "mae_y" in score_payload["external_test"]["metrics"]
+    assert "mae_tmb" in score_payload["external_test"]["metrics"]
     results = {"filter": r1_cached, "hovernet_only": r2, "fs_imowoa": r3}
     summary_df, paired_df = write_cross_arm_tables(results, out_dir)
     assert (out_dir / "ablation_results_summary.csv").is_file()
