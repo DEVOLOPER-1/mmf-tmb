@@ -911,6 +911,36 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
         m.write_text(txt)
         print(f"patched: {m.relative_to(dtfd_dir)}", flush=True)
 
+    # (3d) CLAM cache fast-path, applied independently of the marker guard above: a main1.py
+    # patched by an older notebook run already carries "## REPLICATION PATCH APPLIED ##" but
+    # lacks this block, so it re-extracted CLAM features from the tile JPEGs at train time
+    # (hours per fold) and died on the first corrupt tile instead of reading the pre-filled
+    # DTFD_CLAM_CACHE/<patient>.pt files.
+    if "DTFD_CLAM_CACHE" not in txt:
+        txt = txt.replace(
+            "    print('sss')\n    if A == 'train':",
+            "    print('sss')\n"
+            "    import os as _os, pathlib as _pl\n"
+            "    _cc = _os.environ.get('DTFD_CLAM_CACHE', '')\n"
+            "    if _cc and _os.path.isdir(_cc):\n"
+            "        _slides = {}\n"
+            "        with open(file_address) as _f:\n"
+            "            for _ln in _f:\n"
+            "                _parts = _ln.strip().split(',')\n"
+            "                if len(_parts) >= 2:\n"
+            "                    _slides.setdefault(_pl.Path(_parts[0]).parent.stem, int(_parts[1]))\n"
+            "        if _slides and all(_os.path.isfile(f'{_cc}/{_s}.pt') for _s in _slides):\n"
+            "            _sn, _fl, _bl = [], [], []\n"
+            "            for _s, _lab in _slides.items():\n"
+            "                _sn.append(_s); _bl.append(_lab); _fl.append(torch.load(f'{_cc}/{_s}.pt'))\n"
+            "            print(f'[DTFD_CLAM_CACHE] loaded {len(_sn)} slides from cache')\n"
+            "            return [_sn, _fl, _bl]\n"
+            "    if A == 'train':",
+        )
+        assert "DTFD_CLAM_CACHE" in txt, "main1.py CLAM-cache anchor 'print(\\'sss\\')' not found"
+        m.write_text(txt)
+        print(f"patched: {m.relative_to(dtfd_dir)} (CLAM cache fast-path)", flush=True)
+
     # Model/network.py: make cnv_feature optional so the authors' one-arg ablation
     # calls work (image-only variant = original DTFD-MIL head, MCB skipped)
     n = dtfd_dir / "Model" / "network.py"
@@ -2152,14 +2182,31 @@ def _(
             _by_pid.setdefault(_job["PATIENT_ID"], []).append(_barcode)
 
         rows = []
-        for _pid, _barcodes in tqdm(_by_pid.items(), desc="Aggregating cell features", unit="patient"):
-            _vec = _slide_cell_vec(_barcodes[0]) if len(_barcodes) == 1 else _pooled_cell_vec(_pid, _barcodes)
-            if _vec is not None:
-                rows.append([_pid] + [float(v) for v in _vec])
+        # Resume: a complete cell_features.csv (one row per patient in the pool) is reused.
+        # The aggregation downloads every slide's JSON from Drive (~7 h for the 2,003 slides);
+        # a retry after a later-step crash must not pay that again.
+        _reuse_df = None
+        if cell_csv.is_file():
+            try:
+                _old = pd.read_csv(cell_csv)
+                if (len(_old) == len(_by_pid) and set(_old["ID"].astype(str)) == set(_by_pid)
+                        and _old.shape[1] == 1 + CFG.n_cell_features):
+                    _reuse_df = _old
+            except Exception:
+                _reuse_df = None
+        if _reuse_df is not None:
+            print(f"[Step B] cell_features.csv already complete ({len(_reuse_df)} patients) - reusing",
+                  flush=True)
+            cell_df = _reuse_df
+        else:
+            for _pid, _barcodes in tqdm(_by_pid.items(), desc="Aggregating cell features", unit="patient"):
+                _vec = _slide_cell_vec(_barcodes[0]) if len(_barcodes) == 1 else _pooled_cell_vec(_pid, _barcodes)
+                if _vec is not None:
+                    rows.append([_pid] + [float(v) for v in _vec])
 
-        cell_df = pd.DataFrame(
-            rows, columns=["ID"] + [f"f{i+1}" for i in range(CFG.n_cell_features)]
-        )
+            cell_df = pd.DataFrame(
+                rows, columns=["ID"] + [f"f{i+1}" for i in range(CFG.n_cell_features)]
+            )
         mo.stop(
             cell_df.empty,
             mo.md("**No nuclear features aggregated yet**. Re-run after Step B finishes on at least some slides."),
@@ -2214,7 +2261,9 @@ def _(CFG, DO, WORK, dtfd_dir, jobs, label_csv, tiles_root):
         for _name, _is_train in ((f"train_{_k}.csv", True), (f"test_{_k}.csv", False)):
             _path = data_dir / _name
             _df = pd.read_csv(_path, header=None)
-            _df["_pat"] = _df[0].map(_to_patient)
+            # column 0 is the tile image path (<tiles>/<patient>/<file>.jpg); the patient id is
+            # the parent folder name (long_id for TCGA, passed through by to_patient)
+            _df["_pat"] = _df[0].map(lambda _p: _to_patient(Path(_p).parent.name))
             _known = _df[_df["_pat"].isin(_fold_of)].copy()
             _dropped += len(_df) - len(_known)
             _known = _known[_known["_pat"].map(_fold_of) != _k] if _is_train else \
