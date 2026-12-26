@@ -1068,6 +1068,17 @@ def patch_dtfd_repo(dtfd_dir: Path, model_variant: str = "fusion"):
         m.write_text(mtxt)
         print("patched: main1.py (Track D val selection)", flush=True)
 
+    # test_attention_DTFD_preFeat_MultipleMean returns (auc, prob, label, ...): the val call
+    # assigns the whole 6-tuple to auc_val, so the comparison must take its AUC element.
+    # Applied independently of the marker (a main1.py patched before this fix has the old line).
+    if "if auc_val > best_auc:" in mtxt:
+        mtxt = mtxt.replace(
+            "if auc_val > best_auc:",
+            "if (auc_val[0] if isinstance(auc_val, tuple) else auc_val) > best_auc:",
+        )
+        m.write_text(mtxt)
+        print("patched: main1.py (Track D val selection tuple fix)", flush=True)
+
     # Fold resume: the notebook prints how many folds already have a probas file, but main1.py
     # retrained every fold from scratch on each restart. Skip a fold whose probas file exists.
     mtxt = m.read_text(errors="ignore")
